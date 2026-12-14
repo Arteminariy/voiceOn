@@ -13,7 +13,7 @@ use crate::net::{self, Link, Repaint, Shared};
 
 pub struct Session {
     pub shared: Arc<Shared>,
-    _link: Arc<Link>,
+    pub memes: crate::memepad::transfer::Transfer,
     net: Option<JoinHandle<()>>,
     audio: Option<AudioIo>,
 }
@@ -41,7 +41,8 @@ impl Session {
             cfg.output_device.as_deref(),
         )?;
         let net = net::spawn(link.clone(), shared.clone(), nick);
-        Ok(Session { shared, _link: link, net: Some(net), audio: Some(audio) })
+        let memes = crate::memepad::transfer::Transfer::spawn(link, shared.clone());
+        Ok(Session { shared, memes, net: Some(net), audio: Some(audio) })
     }
 }
 

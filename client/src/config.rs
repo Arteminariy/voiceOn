@@ -28,6 +28,47 @@ pub struct Config {
     pub autostart: bool,
     /// Модуль «Саундпад».
     pub soundpad: SoundpadConfig,
+    pub memepad: MemepadConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MemepadConfig {
+    pub enabled: bool,
+    pub show_button: bool,
+    pub cooldown: u8,
+    pub slots: [MemeSlot; 5],
+}
+
+impl Default for MemepadConfig {
+    fn default() -> Self {
+        Self { enabled: true, show_button: false, cooldown: 5, slots: Default::default() }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MemeSlot {
+    pub name: String,
+    pub key: u8,
+    pub sound: Option<usize>,
+    pub style: MemeStyle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MemeStyle {
+    pub tenths: u8,
+    pub size: u8,
+    pub opacity: u8,
+    pub position: u8,
+    pub effect: u8,
+}
+
+impl Default for MemeStyle {
+    fn default() -> Self {
+        Self { tenths: 20, size: 100, opacity: 100, position: 0, effect: 0 }
+    }
 }
 
 /// Настройки саундпада: модуль выключен по умолчанию.
@@ -68,6 +109,7 @@ impl Default for Config {
             fec_loss_perc: 10,
             autostart: false,
             soundpad: SoundpadConfig::default(),
+            memepad: MemepadConfig::default(),
         }
     }
 }
@@ -107,6 +149,8 @@ mod tests {
     #[test]
     fn old_config_without_soundpad_parses_with_defaults() {
         let cfg: Config = toml::from_str(r#"server = "x""#).unwrap();
+        assert!(cfg.memepad.enabled);
+        assert!(!cfg.memepad.show_button);
         assert!(!cfg.soundpad.enabled);
         assert_eq!(cfg.soundpad.volume, 1.0);
         assert!(cfg.soundpad.slots.is_empty());

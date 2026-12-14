@@ -7,6 +7,7 @@ mod bot;
 mod config;
 mod install;
 mod log;
+mod memepad;
 mod modules;
 mod session;
 mod single_instance;

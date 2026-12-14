@@ -6,9 +6,8 @@ use voiceon_core::dsp::rms;
 use voiceon_core::mixer::SAMPLE_RATE;
 
 /// Максимальная длина звука в слоте, секунд.
-pub const MAX_CLIP_SECS: f32 = 10.0;
-/// Источник длиннее этого отклоняется: мемы короткие, а память не резиновая.
-const MAX_SOURCE_SECS: f32 = 180.0;
+pub const MAX_CLIP_SECS: f32 = 600.0;
+const MAX_SOURCE_SECS: f32 = MAX_CLIP_SECS;
 /// Целевой RMS после нормализации — соразмерно громкости голоса.
 const TARGET_RMS: f32 = 0.1;
 /// Потолок усиления при нормализации (+12 дБ): тише — значит судьба мема такая.
@@ -35,7 +34,7 @@ pub fn decode(path: &Path) -> Result<Vec<f32>, String> {
         hint.with_extension(ext);
     }
     let probed = symphonia::default::get_probe()
-        .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
+        .format(&hint, mss, &FormatOptions { enable_gapless: true, ..Default::default() }, &MetadataOptions::default())
         .map_err(|_| "непонятный формат файла (нужны mp3, wav, ogg или flac)".to_string())?;
     let mut format = probed.format;
     let track = format.default_track().ok_or("в файле нет звуковой дорожки")?;
@@ -68,7 +67,7 @@ pub fn decode(path: &Path) -> Result<Vec<f32>, String> {
         for frame in buf.samples().chunks(channels) {
             mono.push(frame.iter().sum::<f32>() / channels as f32);
         }
-        if rate > 0 && mono.len() as f32 / rate as f32 > MAX_SOURCE_SECS {
+        if rate > 0 && mono.len() > rate as usize * MAX_SOURCE_SECS as usize {
             return Err(format!(
                 "файл длиннее {} мин — обрежь заранее",
                 (MAX_SOURCE_SECS / 60.0) as u32
@@ -130,7 +129,9 @@ fn resample(input: &[f32], from: u32) -> Result<Vec<f32>, String> {
     // Синк-фильтр даёт задержку в начале — срезаем до точной длины.
     let start = delay.min(out.len());
     let end = (start + want).min(out.len());
-    Ok(out[start..end].to_vec())
+    out.copy_within(start..end, 0);
+    out.truncate(end - start);
+    Ok(out)
 }
 
 /// min/max по `buckets` столбцам — волна для диалога обрезки.
@@ -160,7 +161,7 @@ pub fn prepare_clip(source: &[f32], start: f32, end: f32) -> Vec<f32> {
         return Vec::new();
     }
     let start = start.clamp(0.0, dur - 0.1);
-    let end = end.clamp(start + 0.1, dur).min(start + MAX_CLIP_SECS);
+    let end = end.max(start + 0.1).min(dur).min(start + MAX_CLIP_SECS);
     let (a, b) = ((start * SAMPLE_RATE as f32) as usize, (end * SAMPLE_RATE as f32) as usize);
     let mut clip = source[a.min(source.len())..b.min(source.len())].to_vec();
 
@@ -212,14 +213,13 @@ pub fn load_wav(path: &Path) -> Result<Vec<f32>, String> {
     if spec.sample_rate != SAMPLE_RATE || spec.channels != 1 {
         return Err("не файл саундпада (нужен 48 кГц моно)".into());
     }
-    let raw: Vec<i16> = r
-        .into_samples::<i16>()
-        .collect::<Result<Vec<i16>, _>>()
-        .map_err(|e| format!("wav: {e}"))?;
-    let out: Vec<f32> = raw.into_iter().map(|s| s as f32 / 32768.0).collect();
-    if out.len() as f32 / SAMPLE_RATE as f32 > MAX_CLIP_SECS + 1.0 {
+    if r.duration() > SAMPLE_RATE * MAX_CLIP_SECS as u32 {
         return Err("файл слота длиннее положенного".into());
     }
+    let out = r.into_samples::<i16>()
+        .map(|s| s.map(|x| x as f32 / 32768.0))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("wav: {e}"))?;
     Ok(out)
 }
 
@@ -271,9 +271,9 @@ mod tests {
     }
 
     #[test]
-    fn trim_clamps_to_ten_seconds() {
-        let src = vec![0.5f32; 20 * 48000];
-        let clip = prepare_clip(&src, 5.0, 20.0);
+    fn trim_clamps_to_ten_minutes() {
+        let src = vec![0.5f32; 601 * 48000];
+        let clip = prepare_clip(&src, 0.0, 601.0);
         let want = (MAX_CLIP_SECS * 48000.0) as usize;
         assert!((clip.len() as i64 - want as i64).abs() <= 2, "{}", clip.len());
     }
@@ -350,7 +350,7 @@ mod tests {
     fn decode_too_long_errors() {
         let d = tmpdir("long");
         let p = d.join("l.wav");
-        write_wav(&p, 1, 48000, 181.0);
+        write_wav(&p, 1, 8000, 601.0);
         let e = decode(&p).unwrap_err();
         assert!(e.contains("мин"), "{e}");
         let _ = std::fs::remove_dir_all(&d);

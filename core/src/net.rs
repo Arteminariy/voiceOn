@@ -63,6 +63,7 @@ pub struct Controls {
     /// Сервер подтвердил вход: только тогда голос уходит в сеть. Пока мы «подключаемся»,
     /// человек не видит, кто в комнате, и его не должно быть слышно.
     pub connected: AtomicBool,
+    pub meme_relay: AtomicBool,
     vad_threshold: AtomicU32,
 }
 
@@ -77,7 +78,11 @@ impl Controls {
 
 pub type Repaint = Arc<dyn Fn() + Send + Sync>;
 
+pub type MemePacket = (u32, Vec<u8>);
+
 pub struct Shared {
+    /// Ограниченный канал десктопного модуля, без ожидания в голосовом потоке.
+    pub memes: Mutex<Option<std::sync::mpsc::SyncSender<MemePacket>>>,
     pub state: Mutex<State>,
     pub jitter: Mutex<HashMap<u32, JitterBuffer>>,
     pub controls: Controls,
@@ -93,6 +98,7 @@ pub struct Shared {
 impl Shared {
     pub fn new(volumes: HashMap<String, f32>, vad_threshold: f32, repaint: Repaint) -> Arc<Shared> {
         Arc::new(Shared {
+            memes: Mutex::new(None),
             state: Mutex::new(State {
                 status: Status::Connecting,
                 rtt_ms: None,
@@ -112,6 +118,7 @@ impl Shared {
                 deafened: AtomicBool::new(false),
                 denoise: AtomicBool::new(true),
                 connected: AtomicBool::new(false),
+                meme_relay: AtomicBool::new(false),
                 vad_threshold: AtomicU32::new(vad_threshold.to_bits()),
             },
             repaint,
@@ -370,6 +377,8 @@ fn run(link: Arc<Link>, shared: Arc<Shared>, nick: String) {
 
         match h.kind {
             Kind::Welcome => {
+                let capabilities = payload.first().copied().unwrap_or_default();
+                shared.controls.meme_relay.store(capabilities & voiceon_proto::CAP_MEME != 0, Ordering::Relaxed);
                 welcomed = true;
                 last_pong = now;
                 set_status(&shared, Status::Connected, my);
@@ -404,6 +413,11 @@ fn run(link: Arc<Link>, shared: Arc<Shared>, nick: String) {
                         drop(st);
                         (shared.repaint)();
                     }
+                }
+            }
+            Kind::Meme => {
+                if welcomed && let Some(sink) = shared.memes.lock().unwrap().as_ref() {
+                    let _ = sink.try_send((h.session_id, payload));
                 }
             }
             Kind::Voice => {

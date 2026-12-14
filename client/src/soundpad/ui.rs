@@ -190,7 +190,9 @@ fn start_import(pad: &mut Soundpad, slot: usize) {
         let _ = tx.send(r);
     });
     pad.trim = Some(TrimState {
-        source: Vec::new(),
+        source: Default::default(),
+        cursor: 0.0,
+        playing: false,
         peaks: Vec::new(),
         name,
         start: 0.0,
@@ -209,7 +211,7 @@ use crate::mixer::SAMPLE_RATE;
 enum Dlg {
     None,
     Cancel,
-    Preview(usize, usize),
+    Preview,
     StopPreview,
     Add,
 }
@@ -217,8 +219,18 @@ enum Dlg {
 /// Модальный диалог обрезки: волна, ручки начала/конца, прослушивание, «Добавить».
 /// При `deaf` (в звонке с выключенным звуком) прослушивание заблокировано.
 pub fn trim_dialog(ctx: &egui::Context, pad: &mut Soundpad, cfg: &mut Config, deaf: bool) {
-    let previewing = pad.preview_active();
+    let pos = pad.local.as_ref().and_then(|l| l.pad.monitor_position(PREVIEW_SLOT));
     let Some(trim) = &mut pad.trim else { return };
+
+    if trim.playing {
+        if let Some(pos) = pos {
+            trim.cursor = (pos as f32 / SAMPLE_RATE as f32).clamp(trim.start, trim.end);
+            ctx.request_repaint_after(std::time::Duration::from_millis(20));
+        } else {
+            trim.playing = false;
+            trim.cursor = trim.start;
+        }
+    }
 
     // Ответ фонового декода.
     if let Some(rx) = &trim.rx
@@ -231,7 +243,7 @@ pub fn trim_dialog(ctx: &egui::Context, pad: &mut Soundpad, cfg: &mut Config, de
                 if dur < 0.1 {
                     trim.error = Some("слишком короткий файл — нужно хотя бы 0,1 с".into());
                 } else {
-                    trim.source = source;
+                    trim.source = source.into();
                     trim.peaks = peaks;
                     trim.start = 0.0;
                     trim.end = dur.min(import::MAX_CLIP_SECS);
@@ -243,24 +255,23 @@ pub fn trim_dialog(ctx: &egui::Context, pad: &mut Soundpad, cfg: &mut Config, de
     }
 
     let title = trim.name.clone();
-    let mut open = true;
     let mut action = Dlg::None;
     let p = crate::ui::theme::palette(ctx.theme() == egui::Theme::Dark);
-    egui::Window::new(title)
-        .id(egui::Id::unique("soundpad_trim"))
-        .collapsible(false)
-        .resizable(false)
-        .default_width(400.0)
-        .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+    let compact = ctx.content_rect().height() < 310.0;
+    let dialog = egui::Modal::new(egui::Id::unique("soundpad_trim"))
         .frame(
             egui::Frame::NONE
                 .fill(p.surface)
                 .stroke(Stroke::new(1.0, p.border_input))
                 .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::same(16)),
+                .inner_margin(Margin::same(if compact { 10 } else { 16 })),
         )
-        .open(&mut open)
         .show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 52.0).clamp(235.0, 480.0));
+            // После декодирования высота меняется. ScrollArea здесь ограничила бы
+            // плеер размером предыдущего кадра с одной строкой «Загружаю…».
+            ui.spacing_mut().item_spacing.y = if compact { 4.0 } else { 10.0 };
+            ui.add(egui::Label::new(RichText::new(title).font(semibold(14.0)).color(p.text)).truncate());
             if trim.busy {
                 ui.horizontal(|ui| {
                     ui.add(egui::Spinner::new());
@@ -278,41 +289,49 @@ pub fn trim_dialog(ctx: &egui::Context, pad: &mut Soundpad, cfg: &mut Config, de
                 }
                 return;
             }
-            ui.add_space(2.0);
-            waveform(ui, trim, &p);
-            ui.add_space(10.0);
-            let len = trim.end - trim.start;
-            ui.label(
-                RichText::new(format!(
-                    "{} → {} · длина {:.1} с (максимум {:.0} с)",
-                    fmt_time(trim.start),
-                    fmt_time(trim.end),
-                    len,
-                    import::MAX_CLIP_SECS
-                ))
-                .size(12.0)
-                .color(p.dim),
-            );
-            if let Some(e) = &trim.error {
-                ui.add_space(4.0);
-                ui.label(RichText::new(e).size(12.0).color(p.err_text));
+            let previous = (trim.start, trim.end, trim.cursor);
+            waveform(ui, trim, &p, if compact { 64.0 } else { 106.0 });
+            let dur = trim.source.len() as f32 / SAMPLE_RATE as f32;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                for (value, range, icon, tip) in [
+                    (&mut trim.start, 0.0..=(previous.1 - 0.1).max(0.0), ph::ARROW_LINE_LEFT, "Начало"),
+                    (&mut trim.end, (previous.0 + 0.1).min(dur)..=dur, ph::ARROW_LINE_RIGHT, "Конец"),
+                ] {
+                    ui.label(RichText::new(icon).font(crate::ui::theme::icon_font(16.0)).color(p.muted)).on_hover_text(tip);
+                    ui.add(egui::DragValue::new(value).speed(0.05).range(range).fixed_decimals(2).suffix(" с"))
+                        .on_hover_text(format!("{tip} · потяни или введи время в секундах"));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(fmt_time(trim.end - trim.start)).size(12.0).color(p.dim)).on_hover_text("Длина фрагмента");
+                });
+            });
+            if trim.start != previous.0 {
+                trim.cursor = trim.start;
             }
-            ui.add_space(10.0);
+            trim.cursor = trim.cursor.clamp(trim.start, trim.end);
+            if trim.playing && previous != (trim.start, trim.end, trim.cursor) {
+                action = Dlg::Preview;
+            }
+            if let Some(e) = &trim.error {
+                ui.add(egui::Label::new(RichText::new(e).size(12.0).color(p.err_text)).truncate()).on_hover_text(e);
+            }
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                // Одна кнопка: играет — останавливает, тишина — запускает заново (без наложения).
-                if previewing {
-                    if widgets::square_button(ui, ph::STOP, DLG_BTN, Tone::Danger, true, "Остановить прослушивание", &p).clicked() {
+                let (icon, tip) = if trim.playing { (ph::PAUSE, "Пауза") } else { (ph::PLAY, "Прослушать") };
+                if widgets::square_button(ui, icon, DLG_BTN, Tone::Plain, !deaf, tip, &p).clicked() {
+                    if trim.playing {
                         action = Dlg::StopPreview;
-                    }
-                } else {
-                    let tip = if deaf { "Включи звук, чтобы слушать" } else { "Прослушать" };
-                    if widgets::square_button(ui, ph::PLAY, DLG_BTN, Tone::Plain, !deaf, tip, &p).clicked() {
-                        let s = (trim.start * SAMPLE_RATE as f32) as usize;
-                        let e = (trim.end * SAMPLE_RATE as f32) as usize;
-                        action = Dlg::Preview(s, e);
+                    } else {
+                        if trim.cursor >= trim.end { trim.cursor = trim.start; }
+                        action = Dlg::Preview;
                     }
                 }
+                if widgets::square_button(ui, ph::STOP, DLG_BTN, Tone::Plain, true, "К началу фрагмента", &p).clicked() {
+                    trim.cursor = trim.start;
+                    action = Dlg::StopPreview;
+                }
+                ui.label(RichText::new(fmt_time(trim.cursor)).color(p.accent).size(14.0));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if widgets::square_button(ui, ph::CHECK, DLG_BTN, Tone::Accent, true, "Добавить", &p).clicked() {
                         action = Dlg::Add;
@@ -322,31 +341,28 @@ pub fn trim_dialog(ctx: &egui::Context, pad: &mut Soundpad, cfg: &mut Config, de
                     }
                 });
             });
-            ui.add_space(2.0);
         });
 
     match action {
-        Dlg::Preview(s, e) => {
-            if let Some(trim) = &pad.trim {
-                let clip = std::sync::Arc::new(trim.source[s.min(trim.source.len())..e.min(trim.source.len())].to_vec());
+        Dlg::Preview => {
+            if !deaf {
                 if pad.local.is_none() {
-                    match crate::soundpad::preview::LocalPad::start(cfg.output_device.as_deref()) {
+                    match super::preview::LocalPad::start(cfg.output_device.as_deref()) {
                         Ok(l) => pad.local = Some(l),
-                        Err(e) => {
-                            if let Some(trim) = &mut pad.trim {
-                                trim.error = Some(e);
-                            }
-                            return;
-                        }
+                        Err(e) => { trim.error = Some(e); return; }
                     }
                 }
                 let local = pad.local.as_ref().unwrap();
                 local.pad.set_gain(cfg.soundpad.volume);
-                local.pad.stop_slot(PREVIEW_SLOT); // не накладываем на прошлое прослушивание
-                local.pad.play(PREVIEW_SLOT, clip);
+                local.pad.preview(PREVIEW_SLOT, trim.source.clone(),
+                    (trim.cursor * SAMPLE_RATE as f32) as usize, (trim.end * SAMPLE_RATE as f32) as usize);
+                trim.playing = true;
             }
         }
-        Dlg::StopPreview => pad.stop_preview(),
+        Dlg::StopPreview => {
+            trim.playing = false;
+            pad.stop_preview();
+        }
         Dlg::Add => {
             if let Some(dir) = import::sounds_dir() {
                 let trim = pad.trim.as_ref().unwrap();
@@ -364,15 +380,16 @@ pub fn trim_dialog(ctx: &egui::Context, pad: &mut Soundpad, cfg: &mut Config, de
         Dlg::Cancel => pad.close_trim(),
         Dlg::None => {}
     }
-    if !open {
+    if dialog.should_close() {
         pad.close_trim();
     }
 }
 
 /// Полоса волны с ручками начала и конца выбранного куска.
-fn waveform(ui: &mut Ui, trim: &mut TrimState, p: &Palette) {
+fn waveform(ui: &mut Ui, trim: &mut TrimState, p: &Palette, height: f32) {
     let dur = trim.source.len() as f32 / SAMPLE_RATE as f32;
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width().max(280.0), 80.0), Sense::hover());
+    let (area, resp) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click_and_drag());
+    let rect = Rect::from_min_max(area.min + vec2(7.0, 0.0), area.max - vec2(7.0, 22.0));
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(8), p.surface);
 
@@ -396,40 +413,115 @@ fn waveform(ui: &mut Ui, trim: &mut TrimState, p: &Palette) {
         p.accent.gamma_multiply(0.25),
     );
 
-    // Ручки: тонкие вертикали, таскаются мышью.
-    let clamp_range = |start: &mut f32, end: &mut f32| {
-        *start = start.clamp(0.0, dur);
-        *end = end.clamp(0.0, dur);
-        if *end - *start > import::MAX_CLIP_SECS {
-            *end = *start + import::MAX_CLIP_SECS;
+    // Отдельная нижняя дорожка доступна даже при узком выделении.
+    let x = rect.left() + rect.width() * trim.cursor / dur;
+    let y = area.bottom() - 10.0;
+    painter.line_segment([Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)], Stroke::new(4.0, p.track));
+    painter.line_segment([Pos2::new(x0, y), Pos2::new(x, y)], Stroke::new(4.0, p.accent));
+    painter.line_segment([Pos2::new(x, rect.top()), Pos2::new(x, y)], Stroke::new(2.0, p.accent));
+    painter.circle_filled(Pos2::new(x, y), 6.0, p.accent);
+    for (edge, dir, id) in [(x0, -1.0, "trim_start"), (x1, 1.0, "trim_end")] {
+        let handle = Rect::from_two_pos(Pos2::new(edge, rect.top()), Pos2::new(edge + dir * 7.0, rect.bottom()));
+        let r = ui.interact(handle, ui.scope_id().with(id), Sense::drag()).on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+        painter.rect_filled(handle, 2, if r.hovered() || r.dragged() { p.accent } else { p.text });
+        if r.dragged() {
+            let delta = r.drag_delta().x / rect.width() * dur;
+            if dir < 0.0 {
+                trim.start = (trim.start + delta).clamp(0.0, (trim.end - 0.1).max(0.0));
+            } else {
+                trim.end = (trim.end + delta).clamp((trim.start + 0.1).min(dur), dur);
+            }
         }
-        if *end - *start < 0.1 {
-            *end = (*start + 0.1).min(dur);
-        }
-    };
-    let to_sec = |dx: f32| dx / rect.width() * dur;
-    let h_start = ui.interact(Rect::from_min_max(Pos2::new(x0 - 5.0, rect.top()), Pos2::new(x0 + 5.0, rect.bottom())), ui.scope_id().with("trim_start"), Sense::drag());
-    if h_start.dragged() {
-        trim.start = (trim.start + to_sec(h_start.drag_delta().x)).min(trim.end - 0.1);
-        clamp_range(&mut trim.start, &mut trim.end);
     }
-    let h_end = ui.interact(Rect::from_min_max(Pos2::new(x1 - 5.0, rect.top()), Pos2::new(x1 + 5.0, rect.bottom())), ui.scope_id().with("trim_end"), Sense::drag());
-    if h_end.dragged() {
-        trim.end = (trim.end + to_sec(h_end.drag_delta().x)).max(trim.start + 0.1);
-        clamp_range(&mut trim.start, &mut trim.end);
-    }
-    for (x, hovered) in [(x0, h_start.hovered() || h_start.dragged()), (x1, h_end.hovered() || h_end.dragged())] {
-        painter.line_segment(
-            [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
-            Stroke::new(if hovered { 3.0 } else { 2.0 }, p.text),
-        );
-    }
-    if h_start.hovered() || h_end.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    if (resp.clicked() || resp.dragged()) && let Some(pt) = resp.interact_pointer_pos() {
+        trim.cursor = ((pt.x - rect.left()) / rect.width() * dur).clamp(trim.start, trim.end);
     }
 }
 
 fn fmt_time(sec: f32) -> String {
-    format!("{}:{:04.1}", (sec as u32) / 60, sec % 60.0)
+    let ticks = (sec * 10.0).round() as u32;
+    format!("{}:{:02}.{}", ticks / 600, ticks / 10 % 60, ticks % 10)
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, PointerButton, RawInput};
+
+    #[test]
+    fn click_and_drag_scrub_independently_of_trim_handles() {
+        let ctx = egui::Context::default();
+        let mut trim = TrimState {
+            source: std::sync::Arc::new(vec![0.0; SAMPLE_RATE as usize * 10]),
+            peaks: vec![], name: String::new(), cursor: 0.0, playing: false,
+            start: 0.0, end: 10.0, target_slot: 0, busy: false, error: None, rx: None,
+        };
+        let mut frame = |events: Vec<Event>| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(314.0, 130.0))),
+                events, ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                waveform(ui, &mut trim, &crate::ui::theme::palette(true), 106.0);
+            }).textures_delta.clear();
+            (trim.start, trim.cursor, trim.end)
+        };
+        let button = |pos, pressed| Event::PointerButton {
+            pos, button: PointerButton::Primary, pressed, modifiers: Default::default(),
+        };
+        frame(vec![]);
+        let middle = Pos2::new(157.0, 40.0);
+        frame(vec![Event::PointerMoved(middle), button(middle, true)]);
+        assert_eq!(frame(vec![button(middle, false)]), (0.0, 5.0, 10.0));
+        let knob = Pos2::new(157.0, 96.0);
+        let right = Pos2::new(232.0, 96.0);
+        frame(vec![Event::PointerMoved(knob), button(knob, true)]);
+        assert_eq!(frame(vec![Event::PointerMoved(right)]), (0.0, 7.5, 10.0));
+        frame(vec![button(right, false)]);
+        let handle = Pos2::new(3.0, 20.0);
+        frame(vec![Event::PointerMoved(handle), button(handle, true)]);
+        assert_eq!(frame(vec![Event::PointerMoved(handle + vec2(30.0, 0.0))]), (1.0, 7.5, 10.0));
+    }
+}
+
+#[cfg(test)]
+mod dialog_tests {
+    use super::*;
+    use egui::{RawInput, Shape};
+
+    #[test]
+    fn player_grows_after_decode_and_keeps_seek_and_actions_visible() {
+        for size in [vec2(380.0, 560.0), vec2(300.0, 220.0)] {
+            let ctx = egui::Context::default();
+            crate::ui::theme::install(&ctx);
+            let mut cfg = Config::default();
+            let mut pad = Soundpad::default();
+            let (tx, rx) = std::sync::mpsc::channel();
+            pad.trim = Some(TrimState {
+                source: Default::default(), peaks: vec![], name: "camera-shutter.wav".into(),
+                start: 0.0, end: 0.0, cursor: 0.0, playing: false, target_slot: 0,
+                busy: true, error: None, rx: Some(rx),
+            });
+            let screen = Rect::from_min_size(Pos2::ZERO, size);
+            let mut frame = || {
+                let input = RawInput { screen_rect: Some(screen), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| trim_dialog(ui.ctx(), &mut pad, &mut cfg, false));
+                out.textures_delta.clear();
+                out.shapes
+            };
+            for _ in 0..4 { frame(); }
+            tx.send(Ok((vec![0.1; 16_320], vec![(-0.2, 0.2); 128]))).unwrap();
+            for _ in 0..4 { frame(); }
+            let shapes = frame();
+            for glyph in [ph::PLAY, ph::STOP, ph::CHECK, ph::X] {
+                assert!(shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
+                    if t.galley.text() == glyph && screen.intersect(s.clip_rect).contains(t.pos))),
+                    "hidden control {glyph} at {size:?}");
+            }
+            assert!(shapes.iter().any(|s| matches!(&s.shape, Shape::Circle(c)
+                if c.radius == 6.0 && screen.intersect(s.clip_rect).contains(c.center))),
+                "hidden seek knob at {size:?}");
+        }
+    }
+}

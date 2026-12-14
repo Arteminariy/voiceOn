@@ -1,0 +1,320 @@
+use super::*;
+use crate::ui::{
+    theme::{self, Palette},
+    widgets::{self, Tone},
+};
+use eframe::egui::{Align, Layout, RichText, Ui, vec2};
+use egui_phosphor::regular as ph;
+
+fn icon(ui: &mut Ui, glyph: &str, tip: &str, p: &Palette) {
+    ui.label(RichText::new(glyph).font(theme::icon_font(18.0)).color(p.muted)).on_hover_text(tip);
+}
+
+fn slider(ui: &mut Ui, p: &Palette, value: &mut f32, range: std::ops::RangeInclusive<f32>, step: f32, unit: &str) {
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width() - 78.0, 24.0), egui::Sense::click_and_drag());
+    let track = rect.shrink2(vec2(7.0, 10.0));
+    if (response.clicked() || response.dragged() || response.is_pointer_button_down_on())
+        && let Some(point) = response.interact_pointer_pos()
+    {
+        let v = egui::remap_clamp(point.x, track.x_range(), range.clone());
+        *value = (v / step).round() * step;
+    }
+    let x = egui::remap_clamp(*value, range.clone(), track.x_range());
+    let center = egui::pos2(x, track.center().y);
+    ui.painter().rect_filled(track, 2, p.track);
+    ui.painter().rect_filled(egui::Rect::from_min_max(track.min, egui::pos2(x, track.bottom())), 2, p.accent);
+    ui.painter().circle_filled(center, if response.hovered() || response.dragged() { 7.0 } else { 5.5 }, p.accent);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    ui.add(
+        egui::DragValue::new(value).speed(step).range(range).fixed_decimals(usize::from(step < 1.0)).suffix(unit),
+    );
+}
+
+fn key_name(k: u8) -> String {
+    if k == 0 { "Без клавиши".into() } else { format!("F{k}") }
+}
+
+impl Memepad {
+    pub fn drawer(
+        &mut self,
+        ui: &mut Ui,
+        session: Option<&Session>,
+        cfg: &mut Config,
+        sounds: &Soundpad,
+        p: &Palette,
+    ) {
+        ui.spacing_mut().item_spacing.y = 6.0;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("МЕМПАД").font(theme::semibold(12.0)).color(p.muted));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                if widgets::icon_button(ui, ph::DICE_FIVE, 30.0, p.muted, "Случайный мем случайному участнику")
+                    .clicked()
+                {
+                    self.roulette(session, cfg, sounds);
+                }
+                if let Some(s) = session {
+                    if widgets::icon_button(
+                        ui,
+                        ph::CLOUD_ARROW_UP,
+                        30.0,
+                        p.muted,
+                        "Заранее отправить все картинки выбранным получателям без показа",
+                    )
+                    .clicked()
+                    {
+                        for i in 0..5 {
+                            self.send(i, self.target, true, session, cfg, sounds);
+                        }
+                    }
+                    let (roster, my) = {
+                        let st = s.shared.state.lock().unwrap();
+                        (st.roster.clone(), st.my_session)
+                    };
+                    let selected = if self.target == 0 {
+                        "Всем"
+                    } else {
+                        roster
+                            .iter()
+                            .find(|r| r.session_id == self.target)
+                            .map_or("Вышел", |r| r.nick.as_str())
+                    };
+                    let resp = widgets::icon_button(
+                        ui,
+                        ph::USERS,
+                        30.0,
+                        if self.target == 0 { p.muted } else { p.accent },
+                        "Кому показать",
+                    );
+                    egui::Popup::menu(&resp).show(|ui| {
+                        ui.selectable_value(&mut self.target, 0, "Всем");
+                        for entry in roster.iter().filter(|e| e.session_id != my) {
+                            ui.selectable_value(&mut self.target, entry.session_id, &entry.nick);
+                        }
+                    });
+                    ui.add(egui::Label::new(RichText::new(selected).size(12.0).color(p.muted)).truncate());
+                } else {
+                    ui.label(RichText::new("Предпросмотр").size(12.0).color(p.dim));
+                }
+            });
+        });
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let size = ((ui.available_width() - 24.0) / 5.0).clamp(35.0, 56.0);
+            let mut plus = false;
+            for i in 0..5 {
+                let Some(slot) = &self.slots[i] else {
+                    if !plus {
+                        plus = true;
+                        if self.pending.is_some() {
+                            ui.spinner();
+                        } else if widgets::square_button(
+                            ui,
+                            ph::PLUS,
+                            size,
+                            Tone::Plain,
+                            true,
+                            "Добавить картинку",
+                            p,
+                        )
+                        .clicked()
+                        {
+                            self.import(ui.ctx(), i);
+                        }
+                    }
+                    continue;
+                };
+                let sc = &cfg.memepad.slots[i];
+                let (rect, resp) = ui.allocate_exact_size(vec2(size, size), egui::Sense::click());
+                let resp = resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(format!("{}\nПКМ · настройки, замена, удаление", sc.name));
+                ui.painter().rect_filled(rect, 9, p.round_btn);
+                egui::Image::new(&slot.thumb).corner_radius(8).paint_at(ui, rect.shrink(2.0));
+                if resp.hovered() {
+                    ui.painter().rect_stroke(rect, 9, (1.5, p.accent), egui::StrokeKind::Inside);
+                }
+                if sc.key != 0 {
+                    let tag = egui::Rect::from_min_size(rect.left_bottom() + vec2(2.0, -17.0), vec2(23.0, 15.0));
+                    ui.painter().rect_filled(tag, 4, p.surface);
+                    ui.painter().text(
+                        tag.center(),
+                        egui::Align2::CENTER_CENTER,
+                        key_name(sc.key),
+                        egui::FontId::proportional(11.0),
+                        p.text,
+                    );
+                }
+                if resp.clicked() {
+                    self.send(i, self.target, false, session, cfg, sounds);
+                }
+                resp.context_menu(|ui| {
+                    if widgets::menu_item(ui, ph::SLIDERS_HORIZONTAL, "Настроить", p.text).clicked() {
+                        self.edit = Some(i);
+                        ui.close();
+                    }
+                    if widgets::menu_item(ui, ph::EYE, "Посмотреть у себя", p.text).clicked() {
+                        self.preview_request = Some(i);
+                        ui.close();
+                    }
+                    if self.pending.is_none() && widgets::menu_item(ui, ph::SWAP, "Заменить…", p.text).clicked()
+                    {
+                        self.import(ui.ctx(), i);
+                        ui.close();
+                    }
+                    if widgets::menu_item(ui, ph::TRASH, "Удалить", p.err_text).clicked() {
+                        self.slots[i] = None;
+                        cfg.memepad.slots[i] = Default::default();
+                        if let Ok(path) = slot_path(i) {
+                            let _ = std::fs::remove_file(path);
+                        }
+                        let _ = cfg.save();
+                        ui.close();
+                    }
+                });
+            }
+        });
+        if let Some((text, when)) = &self.notice
+            && when.elapsed().as_secs() < 4
+        {
+            ui.label(RichText::new(text).size(12.0).color(p.muted));
+            ui.ctx().request_repaint_after(
+                std::time::Duration::from_secs(4) - when.elapsed().min(std::time::Duration::from_secs(4)),
+            );
+        }
+    }
+
+    pub fn editor(&mut self, ctx: &egui::Context, cfg: &mut Config, sounds: &Soundpad) {
+        let Some(i) = self.edit else { return };
+        let Some(slot) = &self.slots[i] else {
+            self.edit = None;
+            return;
+        };
+        let p = theme::palette(ctx.theme() == egui::Theme::Dark);
+        let sc = &mut cfg.memepad.slots[i];
+        let resp = egui::Modal::new(egui::Id::unique("memepad_editor")).show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 60.0).clamp(218.0, 300.0));
+            ui.horizontal(|ui| {
+                ui.add(egui::Image::new(&slot.thumb).fit_to_exact_size(vec2(42.0, 42.0)).corner_radius(8));
+                ui.add(egui::Label::new(RichText::new(&sc.name).font(theme::semibold(14.0))).truncate());
+            });
+            ui.separator();
+            egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 155.0).max(56.0)).show(
+                ui,
+                |ui| {
+                    ui.spacing_mut().item_spacing.y = 9.0;
+                    let mut secs = sc.style.tenths as f32 / 10.0;
+                    ui.horizontal(|ui| {
+                        icon(ui, ph::TIMER, "Длительность", &p);
+                        slider(ui, &p, &mut secs, 0.1..=5.0, 0.1, " с");
+                    });
+                    sc.style.tenths = (secs * 10.0).round() as u8;
+                    for (glyph, tip, value) in [
+                        (ph::ARROWS_OUT, "Размер", &mut sc.style.size),
+                        (ph::DROP_HALF, "Непрозрачность", &mut sc.style.opacity),
+                    ] {
+                        ui.horizontal(|ui| {
+                            icon(ui, glyph, tip, &p);
+                            let mut percent = *value as f32;
+                            slider(ui, &p, &mut percent, 10.0..=100.0, 1.0, " %");
+                            *value = percent.round() as u8;
+                        });
+                    }
+                    for (glyph, tip, value, choices) in [
+                        (
+                            ph::MAP_PIN,
+                            "Позиция",
+                            &mut sc.style.position,
+                            &[
+                                "По центру",
+                                "Слева сверху",
+                                "Справа сверху",
+                                "Слева снизу",
+                                "Справа снизу",
+                                "Случайно",
+                            ][..],
+                        ),
+                        (
+                            ph::SPARKLE,
+                            "Анимация",
+                            &mut sc.style.effect,
+                            &["Без эффекта", "Плавно", "Приближение", "Тряска"][..],
+                        ),
+                    ] {
+                        *value = (*value).min(choices.len() as u8 - 1);
+                        ui.horizontal(|ui| {
+                            icon(ui, glyph, tip, &p);
+                            egui::ComboBox::from_id_salt(tip)
+                                .width(ui.available_width() - 6.0)
+                                .selected_text(choices[*value as usize])
+                                .show_ui(ui, |ui| {
+                                    for (n, item) in choices.iter().enumerate() {
+                                        ui.selectable_value(value, n as u8, *item);
+                                    }
+                                });
+                        });
+                    }
+                    ui.horizontal(|ui| {
+                        icon(ui, ph::KEYBOARD, "Глобальная клавиша в звонке", &p);
+                        egui::ComboBox::from_id_salt("meme_key")
+                            .width(ui.available_width() - 6.0)
+                            .selected_text(key_name(sc.key))
+                            .show_ui(ui, |ui| {
+                                for k in 0..=11 {
+                                    ui.selectable_value(&mut sc.key, k, key_name(k));
+                                }
+                            });
+                    });
+                    if cfg.soundpad.enabled {
+                        ui.horizontal(|ui| {
+                            icon(ui, ph::MUSIC_NOTE, "Звук для предпросмотра и отправки всем", &p);
+                            let label = sc
+                                .sound
+                                .and_then(|n| sounds.slots.get(n)?.as_ref())
+                                .map_or("Без звука", |s| &s.name);
+                            egui::ComboBox::from_id_salt("meme_sound")
+                                .width(ui.available_width() - 6.0)
+                                .truncate()
+                                .selected_text(label)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut sc.sound, None, "Без звука");
+                                    for (n, clip) in sounds.slots.iter().enumerate() {
+                                        if let Some(c) = clip {
+                                            ui.selectable_value(&mut sc.sound, Some(n), &c.name);
+                                        }
+                                    }
+                                });
+                        });
+                    }
+                },
+            );
+            ui.separator();
+            ui.horizontal(|ui| {
+                if widgets::square_button(ui, ph::EYE, 32.0, Tone::Plain, true, "Предпросмотр у себя", &p)
+                    .clicked()
+                {
+                    self.preview_request = Some(i);
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if widgets::square_button(ui, ph::CHECK, 32.0, Tone::Accent, true, "Готово", &p).clicked()
+                    {
+                        ui.close();
+                    }
+                });
+            });
+        });
+        if resp.should_close() {
+            let key = sc.key;
+            for (j, other) in cfg.memepad.slots.iter_mut().enumerate() {
+                if j != i && other.key == key {
+                    other.key = 0;
+                }
+            }
+            self.edit = None;
+            if let Err(e) = cfg.save() {
+                self.message(e);
+            }
+        }
+    }
+}

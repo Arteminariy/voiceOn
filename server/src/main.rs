@@ -103,9 +103,14 @@ impl Server {
         match h.kind {
             Kind::Hello => self.on_hello(h, &payload, from),
             Kind::Ping => self.send(from, Kind::Pong, h.room_id, &payload),
-            Kind::Voice => {
+            Kind::Voice | Kind::Meme => {
+                let target = if h.kind == Kind::Meme {
+                    let Some(dest) = payload.first_chunk::<4>() else { return };
+                    if self.peers[&h.session_id].room_id != h.room_id { return; }
+                    u32::from_be_bytes(*dest)
+                } else { 0 };
                 for (&sid, p) in &self.peers {
-                    if sid != h.session_id && p.room_id == h.room_id {
+                    if sid != h.session_id && p.room_id == h.room_id && (target == 0 || target == sid) {
                         let _ = self.sock.send_to(pkt, p.addr);
                     }
                 }
@@ -151,7 +156,7 @@ impl Server {
         } else if let Some(p) = self.peers.get_mut(&h.session_id) {
             p.nick = nick;
         }
-        self.send(from, Kind::Welcome, h.room_id, &[]);
+        self.send(from, Kind::Welcome, h.room_id, &[voiceon_proto::CAP_MEME]);
         self.broadcast_roster(h.room_id);
     }
 
@@ -186,8 +191,12 @@ fn load_config() -> Result<Config, String> {
     while let Some(a) = args.next() {
         match a.as_str() {
             "-c" | "--config" => path = args.next().ok_or("после --config нужен путь")?,
+            "-V" | "--version" => {
+                println!("voiceon-server {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
             "-h" | "--help" => {
-                println!("voiceon-server [--config /etc/voiceon/server.toml]");
+                println!("voiceon-server [--config /etc/voiceon/server.toml] [--version]");
                 std::process::exit(0);
             }
             other => return Err(format!("неизвестный аргумент: {other}")),
@@ -221,7 +230,7 @@ fn main() {
         seq: 0,
         peers: HashMap::new(),
     };
-    eprintln!("voiceon-server слушает {}", cfg.bind);
+    eprintln!("voiceon-server {} слушает {}", env!("CARGO_PKG_VERSION"), cfg.bind);
 
     let mut buf = [0u8; MAX_PACKET];
     let mut last_roster = Instant::now();
@@ -247,6 +256,51 @@ fn main() {
             last_roster = now;
             for room in srv.rooms() {
                 srv.broadcast_roster(room);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use voiceon_proto::DEFAULT_ROOM;
+
+    #[test]
+    fn meme_relay_targets_only_selected_peers_in_room() {
+        let sockets: Vec<_> = (0..4).map(|_| {
+            let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+            sock.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+            sock
+        }).collect();
+        let mut srv = Server {
+            sock: UdpSocket::bind("127.0.0.1:0").unwrap(),
+            crypto: Crypto::from_key([9; 32]),
+            session_id: 100,
+            seq: 0,
+            peers: HashMap::new(),
+        };
+        for (i, sock) in sockets.iter().enumerate() {
+            srv.peers.insert(i as u32 + 1, Peer {
+                addr: sock.local_addr().unwrap(),
+                room_id: if i == 3 { 1 } else { DEFAULT_ROOM },
+                nick: i.to_string(),
+                last_seen: Instant::now(),
+                replay: ReplayWindow::new(),
+            });
+        }
+        let mut buf = [0; MAX_PACKET];
+        for (seq, target, recipients) in [(1, 3u32, vec![3]), (2, 0, vec![2, 3]), (3, 4, vec![])] {
+            let h = Header { kind: Kind::Meme, room_id: DEFAULT_ROOM, session_id: 1, seq };
+            let pkt = srv.crypto.seal(&h, &target.to_be_bytes());
+            srv.handle(&pkt, sockets[0].local_addr().unwrap());
+            for (i, sock) in sockets.iter().enumerate() {
+                if recipients.contains(&(i+1)) {
+                    let n = sock.recv(&mut buf).unwrap();
+                    assert_eq!(&buf[..n], pkt.as_slice());
+                } else {
+                    assert!(sock.recv(&mut buf).is_err());
+                }
             }
         }
     }

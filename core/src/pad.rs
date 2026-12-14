@@ -16,6 +16,7 @@ struct Instance {
     slot: usize,
     samples: Arc<Vec<f32>>,
     pos: usize,
+    end: usize,
 }
 
 pub struct Pad {
@@ -52,8 +53,22 @@ impl Pad {
             {
                 q.remove(p);
             }
-            q.push(Instance { slot, samples: samples.clone(), pos: 0 });
+            q.push(Instance { slot, samples: samples.clone(), pos: 0, end: samples.len() });
         }
+    }
+
+    /// Перемотка предпрослушивания без копирования всей записи и без передачи в эфир.
+    pub fn preview(&self, slot: usize, samples: Arc<Vec<f32>>, pos: usize, end: usize) {
+        let mut monitor = self.monitor.lock().unwrap();
+        monitor.retain(|i| i.slot != slot);
+        let end = end.min(samples.len());
+        if pos < end {
+            monitor.push(Instance { slot, samples, pos, end });
+        }
+    }
+
+    pub fn monitor_position(&self, slot: usize) -> Option<usize> {
+        self.monitor.lock().unwrap().iter().find(|i| i.slot == slot).map(|i| i.pos)
     }
 
     pub fn stop_all(&self) {
@@ -108,7 +123,7 @@ fn mix(q: &Mutex<Vec<Instance>>, gain: f32, out: &mut [f32], discard: bool) -> b
         return false;
     }
     for inst in q.iter_mut() {
-        let n = (inst.samples.len() - inst.pos).min(out.len());
+        let n = (inst.end - inst.pos).min(out.len());
         if !discard {
             for (o, &s) in out.iter_mut().zip(&inst.samples[inst.pos..inst.pos + n]) {
                 *o += s * gain;
@@ -116,7 +131,7 @@ fn mix(q: &Mutex<Vec<Instance>>, gain: f32, out: &mut [f32], discard: bool) -> b
         }
         inst.pos += n;
     }
-    q.retain(|i| i.pos < i.samples.len());
+    q.retain(|i| i.pos < i.end);
     drop(q);
     if !discard {
         for s in out.iter_mut() {
@@ -133,6 +148,23 @@ mod tests {
 
     fn clip(value: f32, len: usize) -> Arc<Vec<f32>> {
         Arc::new(vec![value; len])
+    }
+
+    #[test]
+    fn preview_seeks_without_transmitting_or_overlapping() {
+        let pad = Pad::new();
+        let data = clip(0.25, 1000);
+        pad.preview(5, data.clone(), 20, 1000);
+        pad.preview(5, data, 500, 503);
+        let mut frame = [0.0; 2];
+        assert!(!pad.mix_tx(&mut frame, false));
+        pad.mix_monitor(&mut frame, false);
+        assert_eq!(frame, [0.25; 2]);
+        assert_eq!(pad.monitor_position(5), Some(502));
+        frame.fill(0.0);
+        pad.mix_monitor(&mut frame, false);
+        assert_eq!(frame, [0.25, 0.0]);
+        assert_eq!(pad.monitor_position(5), None);
     }
 
     #[test]

@@ -18,6 +18,7 @@ use crate::soundpad::preview::LocalPad;
 pub const SLOT_COUNT: usize = 5;
 /// «Слот» предпрослушивания в диалоге обрезки — вне нумерации настоящих слотов.
 pub const PREVIEW_SLOT: usize = usize::MAX;
+const MEME_PREVIEW_SLOT: usize = usize::MAX - 1;
 
 pub struct Slot {
     pub name: String,
@@ -26,7 +27,9 @@ pub struct Slot {
 
 /// Открытый диалог обрезки; логика — в ui (задача 9 плана).
 pub struct TrimState {
-    pub source: Vec<f32>,
+    pub source: Arc<Vec<f32>>,
+    pub cursor: f32,
+    pub playing: bool,
     pub peaks: Vec<(f32, f32)>,
     pub name: String,
     pub start: f32,
@@ -113,32 +116,57 @@ impl Soundpad {
         }
     }
 
-    /// Только локально (экран входа): инстанс в локальном проигрывателе.
-    /// Наложение и лимит 4 на слот — те же, что в эфире.
-    pub fn play_local(&mut self, cfg: &Config, slot: usize) {
-        let Some(s) = self.slots.get(slot).and_then(|s| s.as_ref()) else { return };
+    /// Отдельный канал мониторинга, чтобы повторный просмотр заменял звук.
+    /// При длинной привязке предпрослушивание заканчивается вместе с картинкой.
+    pub fn preview_meme(&mut self, cfg: &Config, shared: Option<&Shared>, slot: Option<usize>, tenths: u8) {
+        let samples = slot.and_then(|i| self.slots.get(i)?.as_ref()).map(|s| s.samples.clone());
+        let pad = if let Some(sh) = shared {
+            &sh.pad
+        } else {
+            if self.local.is_none() && (samples.is_none() || !cfg.soundpad.enabled) {
+                return;
+            }
+            let Some(local) = self.local_output(cfg) else { return };
+            &local.pad
+        };
+        if cfg.soundpad.enabled && !shared.is_some_and(|s| s.controls.deafened.load(Ordering::Relaxed))
+            && let Some(samples) = samples
+        {
+            let end = tenths.clamp(1, 50) as usize * crate::mixer::SAMPLE_RATE as usize / 10;
+            pad.preview(MEME_PREVIEW_SLOT, samples, 0, end);
+        } else {
+            pad.stop_slot(MEME_PREVIEW_SLOT);
+        }
+    }
+
+    fn local_output(&mut self, cfg: &Config) -> Option<&LocalPad> {
         if self.local.is_none() {
             match LocalPad::start(cfg.output_device.as_deref()) {
                 Ok(l) => self.local = Some(l),
                 Err(e) => {
                     crate::log::info(&format!("саундпад: {e}"));
-                    return;
+                    return None;
                 }
             }
         }
         let local = self.local.as_ref().unwrap();
         local.pad.set_gain(cfg.soundpad.volume);
-        local.pad.play(slot, s.samples.clone());
+        Some(local)
+    }
+
+    /// Только локально (экран входа): инстанс в локальном проигрывателе.
+    /// Наложение и лимит 4 на слот — те же, что в эфире.
+    pub fn play_local(&mut self, cfg: &Config, slot: usize) {
+        let Some(s) = self.slots.get(slot).and_then(|s| s.as_ref()) else { return };
+        let samples = s.samples.clone();
+        if let Some(local) = self.local_output(cfg) {
+            local.pad.play(slot, samples);
+        }
     }
 
     /// Играет ли что-нибудь: в звонке — эфир, плюс локальный проигрыватель (предпрослушивание).
     pub fn any_active(&self, shared: Option<&Shared>) -> bool {
         shared.is_some_and(|s| s.pad.any_active()) || self.local.as_ref().is_some_and(|l| l.pad.any_active())
-    }
-
-    /// Идёт ли предпрослушивание в диалоге обрезки.
-    pub fn preview_active(&self) -> bool {
-        self.local.as_ref().is_some_and(|l| l.pad.slot_active(PREVIEW_SLOT))
     }
 
     pub fn stop_preview(&self) {
@@ -186,6 +214,29 @@ mod tests {
         let d = std::env::temp_dir().join(format!("voiceon-test-{}-{}", name, std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn meme_preview_is_local_restarts_and_respects_deafen() {
+        let mut cfg = Config::default();
+        cfg.soundpad.enabled = true;
+        let mut sounds = Soundpad::default();
+        sounds.slots[2] = Some(Slot { name: "shutter".into(), samples: Arc::new(vec![0.25; 9600]) });
+        let shared = Shared::new(Default::default(), 0.6, Arc::new(|| {}));
+        let mut preview = |slot| sounds.preview_meme(&cfg, Some(&shared), slot, 1);
+        preview(Some(2));
+        preview(Some(2));
+        let mut out = [0.0; 4800];
+        assert!(!shared.pad.mix_tx(&mut out, false));
+        shared.pad.mix_monitor(&mut out, false);
+        assert!(out.iter().all(|&sample| sample == 0.25));
+        assert!(!shared.pad.any_active());
+        preview(Some(2));
+        preview(None);
+        assert!(!shared.pad.any_active());
+        shared.controls.deafened.store(true, Ordering::Relaxed);
+        preview(Some(2));
+        assert!(!shared.pad.any_active());
     }
 
     #[test]
