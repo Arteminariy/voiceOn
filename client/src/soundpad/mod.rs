@@ -20,6 +20,10 @@ pub const SLOT_COUNT: usize = 5;
 pub const PREVIEW_SLOT: usize = usize::MAX;
 const MEME_PREVIEW_SLOT: usize = usize::MAX - 1;
 
+fn meme_samples(tenths: u8) -> usize {
+    tenths.clamp(1, 50) as usize * crate::mixer::SAMPLE_RATE as usize / 10
+}
+
 pub struct Slot {
     pub name: String,
     pub samples: Arc<Vec<f32>>,
@@ -107,12 +111,13 @@ impl Soundpad {
     }
 
     /// Эфир + локальный мониторинг (в звонке); при дефене и без слота — no-op.
-    pub fn play(&self, shared: &Shared, slot: usize) {
+    pub fn play(&self, shared: &Shared, slot: usize, meme_tenths: Option<u8>) {
         if shared.controls.deafened.load(Ordering::Relaxed) {
             return;
         }
         if let Some(s) = self.slots.get(slot).and_then(|s| s.as_ref()) {
-            shared.pad.play(slot, s.samples.clone());
+            let end = meme_tenths.map_or(s.samples.len(), meme_samples);
+            shared.pad.play_until(slot, s.samples.clone(), end);
         }
     }
 
@@ -132,8 +137,7 @@ impl Soundpad {
         if cfg.soundpad.enabled && !shared.is_some_and(|s| s.controls.deafened.load(Ordering::Relaxed))
             && let Some(samples) = samples
         {
-            let end = tenths.clamp(1, 50) as usize * crate::mixer::SAMPLE_RATE as usize / 10;
-            pad.preview(MEME_PREVIEW_SLOT, samples, 0, end);
+            pad.preview(MEME_PREVIEW_SLOT, samples, 0, meme_samples(tenths));
         } else {
             pad.stop_slot(MEME_PREVIEW_SLOT);
         }
@@ -214,6 +218,26 @@ mod tests {
         let d = std::env::temp_dir().join(format!("voiceon-test-{}-{}", name, std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn meme_duration_limits_both_queues_without_looping_or_trimming_the_slot() {
+        let mut sounds = Soundpad::default();
+        let shared = Shared::new(Default::default(), 0.6, Arc::new(|| {}));
+        for (slot, len) in [(0, 480_000), (1, 1234)] {
+            sounds.slots[slot] = Some(Slot { name: "clip".into(), samples: Arc::new(vec![0.25; len]) });
+        }
+        for (slot, limit, expected) in [(0, Some(20), 96_000), (0, None, 480_000), (1, Some(20), 1234)] {
+            sounds.play(&shared, slot, limit);
+            let mut tx = vec![0.0; expected + 1];
+            let mut monitor = tx.clone();
+            assert!(shared.pad.mix_tx(&mut tx, false));
+            shared.pad.mix_monitor(&mut monitor, false);
+            assert_eq!(tx, monitor);
+            assert!(tx[..expected].iter().all(|&s| s == 0.25));
+            assert_eq!(tx[expected], 0.0);
+            assert!(!shared.pad.any_active());
+        }
     }
 
     #[test]

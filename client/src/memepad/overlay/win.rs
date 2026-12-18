@@ -1,12 +1,15 @@
-use super::{Bounds, Result};
+use super::{Bounds, FullscreenTarget, Result, is_cs2};
 use std::{
     ptr::{null, null_mut},
     sync::atomic::{AtomicBool, Ordering},
 };
 use windows_sys::{
     Win32::{
-        Foundation::{HWND, POINT, SIZE},
-        Graphics::Gdi::*,
+        Foundation::{HWND, LPARAM, POINT, RECT, SIZE},
+        Graphics::{
+            Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
+            Gdi::*,
+        },
         UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
     core::w,
@@ -14,17 +17,71 @@ use windows_sys::{
 
 pub struct Window(HWND);
 
+fn monitor_bounds(monitor: HMONITOR) -> std::io::Result<Bounds> {
+    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let r = info.rcMonitor;
+    Ok((r.left, r.top, (r.right - r.left) as u32, (r.bottom - r.top) as u32))
+}
+
+unsafe extern "system" fn inspect_window(hwnd: HWND, data: LPARAM) -> i32 {
+    unsafe {
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == std::process::id()
+            || IsWindowVisible(hwnd) == 0
+            || IsIconic(hwnd) != 0
+            || hwnd == GetShellWindow()
+            || GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW != 0
+        {
+            return 1;
+        }
+        // Клиентская область без рамки и заголовка должна занимать весь монитор.
+        let mut rect = RECT::default();
+        let mut origin = POINT::default();
+        if GetClientRect(hwnd, &mut rect) == 0 || ClientToScreen(hwnd, &mut origin) == 0 {
+            return 1;
+        }
+        let Ok(bounds) = monitor_bounds(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL)) else {
+            return 1;
+        };
+        if bounds != (origin.x, origin.y, rect.right as u32, rect.bottom as u32) {
+            return 1;
+        }
+        // IsWindowVisible возвращает true и для окон на других виртуальных столах.
+        let mut cloaked = 0u32;
+        DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED as u32, (&raw mut cloaked).cast(), size_of::<u32>() as u32);
+        let mut buf = [0u16; 256];
+        let len = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) as usize;
+        if cloaked != 0 || matches!(String::from_utf16_lossy(&buf[..len]).as_str(), "WorkerW" | "Progman") {
+            return 1;
+        }
+        let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) as usize;
+        let cs2 = is_cs2(&String::from_utf16_lossy(&buf[..len]));
+        // EnumWindows вызывает нас синхронно, пока target живёт в Window::new.
+        let target = &mut *(data as *mut FullscreenTarget);
+        target.consider(bounds, cs2, hwnd == GetForegroundWindow());
+        1
+    }
+}
+
 impl Window {
     pub fn new() -> Result<(Self, Bounds)> {
         // Окно и все его ресурсы создаются и освобождаются в одном потоке.
         unsafe {
-            let mut cursor = POINT::default();
-            GetCursorPos(&mut cursor);
-            let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-            if GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY), &mut info) == 0 {
-                return Err(std::io::Error::last_os_error().into());
+            let mut target = FullscreenTarget::default();
+            if GetSystemMetrics(SM_CMONITORS) > 1 {
+                EnumWindows(Some(inspect_window), (&raw mut target) as LPARAM);
             }
-            let r = info.rcMonitor;
+            let bounds = if let Some(bounds) = target.bounds {
+                bounds
+            } else {
+                let mut cursor = POINT::default();
+                GetCursorPos(&mut cursor);
+                monitor_bounds(MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY))?
+            };
             let hwnd = CreateWindowExW(
                 WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                 w!("STATIC"),
@@ -42,7 +99,7 @@ impl Window {
             if hwnd.is_null() {
                 return Err(std::io::Error::last_os_error().into());
             }
-            Ok((Self(hwnd), (r.left, r.top, (r.right - r.left) as u32, (r.bottom - r.top) as u32)))
+            Ok((Self(hwnd), bounds))
         }
     }
 

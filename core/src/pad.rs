@@ -46,6 +46,16 @@ impl Pad {
     /// Добавить инстанс в обе очереди; если у слота уже MAX_INSTANCES_PER_SLOT —
     /// вытеснить старейший инстанс слота.
     pub fn play(&self, slot: usize, samples: Arc<Vec<f32>>) {
+        let end = samples.len();
+        self.play_until(slot, samples, end);
+    }
+
+    /// Ограничить только этот запуск в обеих очередях, сохранив исходный клип.
+    pub fn play_until(&self, slot: usize, samples: Arc<Vec<f32>>, end: usize) {
+        let end = end.min(samples.len());
+        if end == 0 {
+            return;
+        }
         for q in [&self.tx, &self.monitor] {
             let mut q = q.lock().unwrap();
             if q.iter().filter(|i| i.slot == slot).count() >= MAX_INSTANCES_PER_SLOT
@@ -53,7 +63,7 @@ impl Pad {
             {
                 q.remove(p);
             }
-            q.push(Instance { slot, samples: samples.clone(), pos: 0, end: samples.len() });
+            q.push(Instance { slot, samples: samples.clone(), pos: 0, end });
         }
     }
 

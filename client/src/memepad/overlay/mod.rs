@@ -19,6 +19,46 @@ use std::{
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Bounds = (i32, i32, u32, u32);
 
+// Обход от верхних окон к нижним. При одинаковом приоритете оставляем первое.
+#[derive(Default)]
+struct FullscreenTarget {
+    bounds: Option<Bounds>,
+    priority: (bool, bool),
+}
+
+impl FullscreenTarget {
+    fn consider(&mut self, bounds: Bounds, cs2: bool, active: bool) {
+        let priority = (cs2, active);
+        if self.bounds.is_none() || priority > self.priority {
+            self.bounds = Some(bounds);
+            self.priority = priority;
+        }
+    }
+}
+
+fn is_cs2(name: &str) -> bool {
+    let name = name.trim();
+    ["Counter-Strike 2", "cs2", "cs2.exe", "steam_app_730"]
+        .iter()
+        .any(|id| name.eq_ignore_ascii_case(id))
+}
+
+#[test]
+fn fullscreen_cs2_beats_active_fullscreen_and_stack_order_breaks_ties() {
+    let left = (-1920, 0, 1920, 1080);
+    let right = (0, 0, 2560, 1440);
+    let mut target = FullscreenTarget::default();
+    assert_eq!(target.bounds, None);
+    target.consider(left, false, false);
+    target.consider(right, false, false);
+    assert_eq!(target.bounds, Some(left));
+    target.consider(right, false, true);
+    assert_eq!(target.bounds, Some(right));
+    target.consider(left, is_cs2("Counter-Strike 2"), false);
+    target.consider(right, is_cs2("Counter-Strike 2 - YouTube"), true);
+    assert_eq!(target.bounds, Some(left));
+}
+
 pub struct Handle(Arc<AtomicBool>, Option<std::thread::JoinHandle<()>>);
 impl Drop for Handle {
     fn drop(&mut self) {

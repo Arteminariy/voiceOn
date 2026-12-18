@@ -224,7 +224,7 @@ impl Memepad {
             && cfg.soundpad.enabled
             && let Some(n) = sc.sound
         {
-            sounds.play(&s.shared, n);
+            sounds.play(&s.shared, n, Some(sc.style.tenths));
         }
         self.message(if preload { "Предзагрузка запрошена" } else { "Отправлено" });
     }
