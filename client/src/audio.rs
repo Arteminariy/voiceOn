@@ -107,6 +107,7 @@ fn report_error(shared: &Shared, e: cpal::Error) {
 }
 
 pub fn start(
+    meme_pad: Arc<voiceon_core::pad::Pad>,
     shared: Arc<Shared>,
     tx: TxPipeline,
     input_name: Option<&str>,
@@ -192,6 +193,7 @@ pub fn start(
                     // Локальный мониторинг саундпада; при дефене — молчит, но таймлайн идёт.
                     let deaf = sh.controls.deafened.load(Ordering::Relaxed);
                     sh.pad.mix_monitor(&mut frame, deaf);
+                    meme_pad.mix_monitor(&mut frame, deaf);
                     resampled.clear();
                     rs.process(&frame, &mut resampled);
                     out_prod.push_slice(&resampled);

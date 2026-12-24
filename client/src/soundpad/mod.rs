@@ -18,12 +18,6 @@ use crate::soundpad::preview::LocalPad;
 pub const SLOT_COUNT: usize = 5;
 /// «Слот» предпрослушивания в диалоге обрезки — вне нумерации настоящих слотов.
 pub const PREVIEW_SLOT: usize = usize::MAX;
-const MEME_PREVIEW_SLOT: usize = usize::MAX - 1;
-
-fn meme_samples(tenths: u8) -> usize {
-    tenths.clamp(1, 50) as usize * crate::mixer::SAMPLE_RATE as usize / 10
-}
-
 pub struct Slot {
     pub name: String,
     pub samples: Arc<Vec<f32>>,
@@ -111,35 +105,12 @@ impl Soundpad {
     }
 
     /// Эфир + локальный мониторинг (в звонке); при дефене и без слота — no-op.
-    pub fn play(&self, shared: &Shared, slot: usize, meme_tenths: Option<u8>) {
+    pub fn play(&self, shared: &Shared, slot: usize) {
         if shared.controls.deafened.load(Ordering::Relaxed) {
             return;
         }
         if let Some(s) = self.slots.get(slot).and_then(|s| s.as_ref()) {
-            let end = meme_tenths.map_or(s.samples.len(), meme_samples);
-            shared.pad.play_until(slot, s.samples.clone(), end);
-        }
-    }
-
-    /// Отдельный канал мониторинга, чтобы повторный просмотр заменял звук.
-    /// При длинной привязке предпрослушивание заканчивается вместе с картинкой.
-    pub fn preview_meme(&mut self, cfg: &Config, shared: Option<&Shared>, slot: Option<usize>, tenths: u8) {
-        let samples = slot.and_then(|i| self.slots.get(i)?.as_ref()).map(|s| s.samples.clone());
-        let pad = if let Some(sh) = shared {
-            &sh.pad
-        } else {
-            if self.local.is_none() && (samples.is_none() || !cfg.soundpad.enabled) {
-                return;
-            }
-            let Some(local) = self.local_output(cfg) else { return };
-            &local.pad
-        };
-        if cfg.soundpad.enabled && !shared.is_some_and(|s| s.controls.deafened.load(Ordering::Relaxed))
-            && let Some(samples) = samples
-        {
-            pad.preview(MEME_PREVIEW_SLOT, samples, 0, meme_samples(tenths));
-        } else {
-            pad.stop_slot(MEME_PREVIEW_SLOT);
+            shared.pad.play(slot, s.samples.clone());
         }
     }
 
@@ -218,49 +189,6 @@ mod tests {
         let d = std::env::temp_dir().join(format!("voiceon-test-{}-{}", name, std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         d
-    }
-
-    #[test]
-    fn meme_duration_limits_both_queues_without_looping_or_trimming_the_slot() {
-        let mut sounds = Soundpad::default();
-        let shared = Shared::new(Default::default(), 0.6, Arc::new(|| {}));
-        for (slot, len) in [(0, 480_000), (1, 1234)] {
-            sounds.slots[slot] = Some(Slot { name: "clip".into(), samples: Arc::new(vec![0.25; len]) });
-        }
-        for (slot, limit, expected) in [(0, Some(20), 96_000), (0, None, 480_000), (1, Some(20), 1234)] {
-            sounds.play(&shared, slot, limit);
-            let mut tx = vec![0.0; expected + 1];
-            let mut monitor = tx.clone();
-            assert!(shared.pad.mix_tx(&mut tx, false));
-            shared.pad.mix_monitor(&mut monitor, false);
-            assert_eq!(tx, monitor);
-            assert!(tx[..expected].iter().all(|&s| s == 0.25));
-            assert_eq!(tx[expected], 0.0);
-            assert!(!shared.pad.any_active());
-        }
-    }
-
-    #[test]
-    fn meme_preview_is_local_restarts_and_respects_deafen() {
-        let mut cfg = Config::default();
-        cfg.soundpad.enabled = true;
-        let mut sounds = Soundpad::default();
-        sounds.slots[2] = Some(Slot { name: "shutter".into(), samples: Arc::new(vec![0.25; 9600]) });
-        let shared = Shared::new(Default::default(), 0.6, Arc::new(|| {}));
-        let mut preview = |slot| sounds.preview_meme(&cfg, Some(&shared), slot, 1);
-        preview(Some(2));
-        preview(Some(2));
-        let mut out = [0.0; 4800];
-        assert!(!shared.pad.mix_tx(&mut out, false));
-        shared.pad.mix_monitor(&mut out, false);
-        assert!(out.iter().all(|&sample| sample == 0.25));
-        assert!(!shared.pad.any_active());
-        preview(Some(2));
-        preview(None);
-        assert!(!shared.pad.any_active());
-        shared.controls.deafened.store(true, Ordering::Relaxed);
-        preview(Some(2));
-        assert!(!shared.pad.any_active());
     }
 
     #[test]

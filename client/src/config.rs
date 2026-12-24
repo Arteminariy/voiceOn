@@ -37,12 +37,13 @@ pub struct MemepadConfig {
     pub enabled: bool,
     pub show_button: bool,
     pub cooldown: u8,
+    pub volume: f32,
     pub slots: [MemeSlot; 5],
 }
 
 impl Default for MemepadConfig {
     fn default() -> Self {
-        Self { enabled: true, show_button: false, cooldown: 5, slots: Default::default() }
+        Self { enabled: true, show_button: false, cooldown: 5, volume: 1.0, slots: Default::default() }
     }
 }
 
@@ -51,7 +52,10 @@ impl Default for MemepadConfig {
 pub struct MemeSlot {
     pub name: String,
     pub key: u8,
+    /// Старая ссылка на саундпад, только для однократного переноса.
     pub sound: Option<usize>,
+    pub sound_name: String,
+    pub muted: bool,
     pub style: MemeStyle,
 }
 

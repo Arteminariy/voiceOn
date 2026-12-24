@@ -88,7 +88,7 @@ pub fn drawer(ui: &mut Ui, pad: &mut Soundpad, session: Option<&Session>, cfg: &
 
     match action {
         Some(Act::Play(i)) => match session {
-            Some(s) => pad.play(&s.shared, i, None),
+            Some(s) => pad.play(&s.shared, i),
             None => pad.play_local(cfg, i),
         },
         Some(Act::Import(i)) | Some(Act::Replace(i)) => start_import(pad, i),

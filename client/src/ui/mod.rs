@@ -94,10 +94,11 @@ impl VoiceApp {
                 None
             }
         };
-        let cfg = Config::load();
+        let mut cfg = Config::load();
         let soundpad = crate::soundpad::import::sounds_dir()
             .map(|d| Soundpad::load(&cfg, &d))
             .unwrap_or_default();
+        crate::memepad::migrate(&mut cfg, &soundpad);
         // Путь к exe мог поменяться (установка) — прописываем автозапуск заново.
         let autostart_error = if cfg.autostart { crate::autostart::set(true).err() } else { None };
         if let Some(e) = &autostart_error {
@@ -291,7 +292,7 @@ impl VoiceApp {
                         .corner_radius(CornerRadius::same(12)).inner_margin(Margin::same(12))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            self.memepad.drawer(ui, None, &mut self.cfg, &self.soundpad, &p);
+                            self.memepad.drawer(ui, None, &mut self.cfg, &p);
                         });
                 }
                 // Саундпад раскрывается прямо под кнопкой, которая его открывает.
@@ -420,7 +421,7 @@ impl VoiceApp {
                 .show_separator_line(true)
                 .frame(Frame::NONE.fill(p.bg).inner_margin(Margin::symmetric(16, 10)))
                 .show(ui, |ui| {
-                    self.memepad.drawer(ui, Some(session), &mut self.cfg, &self.soundpad, &p);
+                    self.memepad.drawer(ui, Some(session), &mut self.cfg, &p);
                 });
         }
 
@@ -657,12 +658,18 @@ impl VoiceApp {
                             changed |= widgets::toggle(ui, &mut self.cfg.memepad.enabled, &p);
                         });
                     });
-                    ui.label(RichText::new("Показывать картинки из звонка поверх других окон").size(12.0).color(p.dim));
+                    ui.label(RichText::new("Показывать мемы из звонка поверх других окон").size(12.0).color(p.dim));
                     if self.cfg.memepad.enabled {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("Показывать кнопку").size(14.0).color(p.text));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 changed |= widgets::toggle(ui, &mut self.cfg.memepad.show_button, &p);
+                            });
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Громкость мемов").size(13.0).color(p.muted));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                changed |= widgets::volume_slider(ui, 110.0, &mut self.cfg.memepad.volume, &p);
                             });
                         });
                         ui.horizontal(|ui| {
@@ -872,7 +879,7 @@ impl eframe::App for VoiceApp {
             self.hidden_pos = None; // окно ещё не расставлено — при показе место выберет оконный менеджер
         }
         self.handle_tray(ctx);
-        self.memepad.tick(ctx, &mut self.cfg, self.session.as_ref(), &self.soundpad);
+        self.memepad.tick(ctx, &mut self.cfg, self.session.as_ref());
         if crate::single_instance::take_show_request() {
             self.show(ctx);
         }
@@ -924,8 +931,8 @@ impl eframe::App for VoiceApp {
         if deafened {
             self.soundpad.stop_all(self.session.as_ref().map(|s| s.shared.as_ref()));
         }
-        self.memepad.editor(ui.ctx(), &mut self.cfg, &self.soundpad);
-        self.memepad.preview_requested(&self.cfg, self.session.as_ref(), &mut self.soundpad);
+        self.memepad.editor(ui.ctx(), &mut self.cfg);
+        self.memepad.preview_requested(&self.cfg, self.session.as_ref());
         // Диалог обрезки саундпада поверх любого экрана.
         if self.soundpad.trim.is_some() {
             crate::soundpad::ui::trim_dialog(ui.ctx(), &mut self.soundpad, &mut self.cfg, deafened);

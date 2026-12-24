@@ -1,8 +1,6 @@
 //! Offer (показ или предзагрузка) → запрос недостающих блоков → данные.
 //! Повторы команд идемпотентны. Кэш ограничен, хранится только до выхода из звонка.
-use super::media;
-#[cfg(not(test))]
-use super::overlay;
+use super::{media, overlay, sound};
 use crate::{
     config::MemeStyle,
     net::{self, Link, Shared},
@@ -20,7 +18,14 @@ use std::{
 use voiceon_proto::Kind;
 
 const BLOCK: usize = 1024;
-const MASK: usize = media::MAX_BYTES / BLOCK / 8;
+// Старый WANT содержит ровно 256 байт (2 МиБ). Большие файлы
+// запрашиваем страницами с однобайтным номером перед битовой картой.
+const PAGE: usize = 256;
+const PAGE_BYTES: usize = PAGE * 8 * BLOCK;
+const MASK: usize = sound::MAX_PACKET_BYTES.div_ceil(PAGE_BYTES) * PAGE;
+// Пять полных слотов с запасом на повторные запросы и потери.
+const LIFETIME: Duration = Duration::from_secs(180);
+const MEMORY_BUDGET: usize = 5 * sound::MAX_PACKET_BYTES;
 const OFFER: u8 = 1;
 const WANT: u8 = 2;
 const DATA: u8 = 3;
@@ -47,6 +52,7 @@ pub struct SendImage {
 pub struct Settings {
     pub enabled: AtomicBool,
     pub cooldown: AtomicU8,
+    output: Option<(Arc<Shared>, Arc<voiceon_core::pad::Pad>)>,
 }
 
 pub struct Transfer {
@@ -57,11 +63,11 @@ pub struct Transfer {
 }
 
 impl Transfer {
-    pub fn spawn(link: Arc<Link>, shared: Arc<Shared>) -> Self {
+    pub fn spawn(link: Arc<Link>, shared: Arc<Shared>, output: Arc<voiceon_core::pad::Pad>) -> Self {
         let (sink, rx) = mpsc::sync_channel(256);
         *shared.memes.lock().unwrap() = Some(sink);
         let (tx, commands) = mpsc::sync_channel(10);
-        let settings = Arc::new(Settings::default());
+        let settings = Arc::new(Settings { output: Some((shared.clone(), output)), ..Default::default() });
         let done = Arc::new(AtomicBool::new(false));
         let (cfg, quit) = (settings.clone(), done.clone());
         let thread = std::thread::spawn(move || {
@@ -148,7 +154,6 @@ struct Room {
     seen: VecDeque<(u32, u32)>,
     next_show: Option<Instant>,
     next_send: Option<Instant>,
-    #[cfg(not(test))]
     overlay: Option<overlay::Handle>,
 }
 
@@ -172,7 +177,7 @@ impl Room {
         }
     }
 
-    fn show(&mut self, bytes: Arc<Vec<u8>>, style: MemeStyle, cfg: &Settings) {
+    fn show(&mut self, from: u32, bytes: Arc<Vec<u8>>, style: MemeStyle, cfg: &Settings) {
         let now = Instant::now();
         if self.next_show.is_some_and(|t| t > now) {
             return;
@@ -181,14 +186,16 @@ impl Room {
             now + Duration::from_millis(style.tenths as u64 * 100)
                 + Duration::from_secs(cfg.cooldown.load(Ordering::Relaxed).clamp(1, 60) as u64),
         );
-        #[cfg(not(test))]
-        {
-            self.overlay = Some(overlay::show(bytes, style));
-        }
-        #[cfg(test)]
-        {
-            let _ = bytes;
-        }
+        let Some((shared, pad)) = &cfg.output else { return };
+        let output = if shared.controls.deafened.load(Ordering::Relaxed) {
+            None
+        } else {
+            let state = shared.state.lock().unwrap();
+            let gain = state.nick_of(from).and_then(|n| state.volumes.get(n)).copied().unwrap_or(1.0);
+            Some(sound::Output { pad: pad.clone(), channel: sound::INCOMING, gain })
+        };
+        self.overlay = None;
+        self.overlay = Some(overlay::show(bytes, style, output));
     }
 
     fn receive(&mut self, from: u32, p: &[u8], link: &Link, cfg: &Settings) {
@@ -204,7 +211,7 @@ impl Room {
         match p[4] {
             OFFER if matches!(body.len(), 8 | 13) => {
                 let len = u32::from_be_bytes(body[..4].try_into().unwrap()) as usize;
-                if !(1..=media::MAX_BYTES).contains(&len) {
+                if !(1..=sound::MAX_PACKET_BYTES).contains(&len) {
                     return;
                 }
                 let event = (from, u32::from_be_bytes(body[4..8].try_into().unwrap()));
@@ -216,7 +223,7 @@ impl Room {
                 }
                 self.seen.push_back(event);
                 let style = (body.len() == 13).then(|| MemeStyle {
-                    tenths: body[8].clamp(1, 50),
+                    tenths: body[8].clamp(1, media::MAX_TENTHS),
                     size: body[9].clamp(10, 100),
                     opacity: body[10].clamp(10, 100),
                     position: body[11].min(5),
@@ -224,7 +231,7 @@ impl Room {
                 });
                 if let Some((_, bytes)) = self.cache.iter().find(|(k, _)| *k == id) {
                     if let Some(s) = style {
-                        self.show(bytes.clone(), s, cfg);
+                        self.show(from, bytes.clone(), s, cfg);
                     }
                     return;
                 }
@@ -234,37 +241,49 @@ impl Room {
                     }
                     return;
                 }
-                if self.downloads.len() >= 10 {
+                if self.downloads.len() >= 10
+                    || self.downloads.iter().map(|d| d.bytes.len()).sum::<usize>() + len > MEMORY_BUDGET
+                {
                     return;
                 }
                 let mut d = Download::new(from, id, len);
                 d.show = style;
                 self.downloads.push_back(d);
             }
-            WANT if body.len() == MASK => {
+            WANT => {
+                let (page, mask) = match body.len() {
+                    PAGE => (0, body),
+                    n if n == PAGE + 1 => (body[0] as usize, &body[1..]),
+                    _ => return,
+                };
                 if let Some(u) =
                     self.uploads.iter_mut().find(|u| u.id == id && (u.target == 0 || u.target == from))
+                    && page * PAGE_BYTES < u.bytes.len()
                 {
-                    for (dst, src) in u.pending.iter_mut().zip(body) {
+                    for (dst, src) in u.pending[page * PAGE..].iter_mut().zip(mask) {
                         *dst |= src;
                     }
                 }
             }
             DATA if body.len() > 2 => {
-                let Some(idx) = self.downloads.iter().position(|d| d.id == id && d.from == from) else { return };
+                let Some(idx) = self.downloads.iter().position(|d| d.id == id && d.from == from) else {
+                    return;
+                };
                 let i = u16::from_be_bytes([body[0], body[1]]) as usize;
                 if self.downloads[idx].put(i, &body[2..]) {
                     let d = self.downloads.remove(idx).unwrap();
-                    if digest(&d.bytes) != id {
+                    if digest(&d.bytes) != id || sound::split(&d.bytes).is_err() {
                         return;
                     }
                     let bytes = Arc::new(d.bytes);
-                    if self.cache.len() >= 16 {
+                    while self.cache.len() >= 16
+                        || self.cache.iter().map(|(_, b)| b.len()).sum::<usize>() + bytes.len() > MEMORY_BUDGET
+                    {
                         self.cache.pop_front();
                     }
                     self.cache.push_back((id, bytes.clone()));
                     if let Some(s) = d.show {
-                        self.show(bytes, s, cfg);
+                        self.show(from, bytes, s, cfg);
                     }
                 }
             }
@@ -274,22 +293,32 @@ impl Room {
 
     fn tick(&mut self, link: &Link) {
         let now = Instant::now();
-        self.downloads.retain(|d| d.created.elapsed().as_secs() < 30);
+        self.downloads.retain(|d| d.created.elapsed() < LIFETIME);
         for d in &mut self.downloads {
             if d.requested.is_none_or(|t| t.elapsed() >= Duration::from_millis(450)) {
-                let mut p = packet(d.from, WANT, d.id);
-                p.extend(d.missing);
-                link.send(Kind::Meme, &p);
+                for (page, mask) in d.missing.chunks_exact(PAGE).enumerate() {
+                    if mask == [0; PAGE] {
+                        continue;
+                    }
+                    let mut p = packet(d.from, WANT, d.id);
+                    if d.bytes.len() > PAGE_BYTES {
+                        p.push(page as u8);
+                    }
+                    p.extend(mask);
+                    link.send(Kind::Meme, &p);
+                }
                 d.requested = Some(now);
             }
         }
         if self.next_send.is_some_and(|t| t > now) {
             return;
         }
-        self.uploads.retain(|u| u.created.elapsed().as_secs() < 35);
+        self.uploads.retain(|u| u.created.elapsed() < LIFETIME + Duration::from_secs(5));
         // Не более четырёх датаграмм за 6 мс. Голос проходит между пачками.
         for _ in 0..4 {
-            let Some(u) = self.uploads.iter_mut().rev().find(|u| u.pending != [0; MASK]) else { break };
+            let Some(u) = self.uploads.iter_mut().rev().find(|u| u.pending != [0; MASK]) else {
+                break;
+            };
             let j = u.pending.iter().position(|b| *b != 0).unwrap();
             let i = j * 8 + u.pending[j].trailing_zeros() as usize;
             u.pending[j] &= u.pending[j] - 1;
@@ -331,6 +360,15 @@ mod network_tests {
 
     #[test]
     fn preload_via_encrypted_packets_then_cached_trigger() {
+        roundtrip(BLOCK * 2 + 9);
+    }
+
+    #[test]
+    fn large_transfer_retries_each_page_including_partial_last_block() {
+        roundtrip(sound::MAX_PACKET_BYTES);
+    }
+
+    fn roundtrip(len: usize) {
         let wire = UdpSocket::bind("127.0.0.1:0").unwrap();
         wire.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let crypto = Crypto::from_key([7; 32]);
@@ -338,7 +376,11 @@ mod network_tests {
         let receiver = Link::new(crypto.clone(), wire.local_addr().unwrap()).unwrap();
         let cfg = Settings::default();
         let (mut a, mut b) = (Room::default(), Room::default());
-        let data = Arc::new(vec![42; BLOCK * 2 + 9]);
+        let data = if len == sound::MAX_PACKET_BYTES {
+            Arc::new(sound::pack(&vec![42; media::MAX_BYTES], &vec![0.1; media::MAX_SAMPLES]))
+        } else {
+            Arc::new(vec![42; len])
+        };
         let read = || {
             let mut packet = [0; MAX_PACKET];
             let n = wire.recv(&mut packet).unwrap();
@@ -355,11 +397,30 @@ mod network_tests {
         };
         send(&mut a, &mut b, None);
         assert_eq!(b.downloads.len(), 1);
+        let pages = len.div_ceil(PAGE_BYTES);
+        let mut missing = 0;
+        // Эмулируем потерю последнего блока каждой страницы большого файла.
+        for (i, chunk) in data.chunks(BLOCK).enumerate() {
+            if pages == 1 || ((i + 1) * BLOCK).is_multiple_of(PAGE_BYTES) || (i + 1) * BLOCK >= len {
+                missing += 1;
+            } else {
+                assert!(!b.downloads[0].put(i, chunk));
+            }
+        }
         b.tick(&receiver);
-        let (from, p) = read();
-        a.receive(from, &p, &sender, &cfg);
-        a.tick(&sender);
-        for _ in 0..3 {
+        for page in 0..pages {
+            let (from, p) = read();
+            assert_eq!(p.len(), 21 + PAGE + usize::from(pages > 1));
+            if pages > 1 {
+                assert_eq!(p[21] as usize, page);
+            }
+            a.receive(from, &p, &sender, &cfg);
+        }
+        for i in 0..missing {
+            if i % 4 == 0 {
+                a.next_send = None;
+                a.tick(&sender);
+            }
             let (from, p) = read();
             b.receive(from, &p, &receiver, &cfg);
         }

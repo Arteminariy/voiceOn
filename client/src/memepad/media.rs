@@ -1,12 +1,17 @@
-//! В сеть уходят только файлы изображений. У статики убираем метаданные и
+//! Видео при импорте становится WebP. У статики убираем метаданные и
 //! уменьшаем разрешение. Ограничения на декодирование действуют и на приёме.
 use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, RgbaImage};
 use std::io::{Cursor, Read};
 use std::path::Path;
 
-pub const MAX_BYTES: usize = 2 * 1024 * 1024;
-const MAX_PIXELS: u64 = 12_000_000;
-pub type Frames = Vec<(RgbaImage, u32)>;
+pub const MAX_BYTES: usize = 10 * 1024 * 1024;
+const MAX_STATIC: usize = 2 << 20;
+pub const MAX_TENTHS: u8 = 50;
+pub const MAX_SAMPLES: usize = MAX_TENTHS as usize * crate::mixer::SAMPLE_RATE as usize / 10;
+pub fn samples(tenths: u8) -> usize {
+    tenths.clamp(1, MAX_TENTHS) as usize * crate::mixer::SAMPLE_RATE as usize / 10
+}
+type Frames<'a> = Box<dyn Iterator<Item = Result<(RgbaImage, u32), String>> + 'a>;
 
 fn limits(side: u32) -> Limits {
     let mut l = Limits::default();
@@ -16,7 +21,7 @@ fn limits(side: u32) -> Limits {
     l
 }
 
-fn read(path: &Path, max: usize) -> Result<Vec<u8>, String> {
+pub fn read(path: &Path, max: usize) -> Result<Vec<u8>, String> {
     let mut bytes = vec![];
     std::fs::File::open(path)
         .and_then(|f| f.take(max as u64 + 1).read_to_end(&mut bytes))
@@ -40,7 +45,7 @@ pub fn import(path: &Path) -> Result<Vec<u8>, String> {
             && image::codecs::webp::WebPDecoder::new(Cursor::new(&bytes)).is_ok_and(|d| d.has_animation()))
     {
         if bytes.len() > MAX_BYTES {
-            return Err("Анимация больше 2 МиБ".into());
+            return Err("Анимация больше 10 МиБ".into());
         }
         return Ok(bytes);
     }
@@ -58,38 +63,32 @@ pub fn import(path: &Path) -> Result<Vec<u8>, String> {
                 .encode_image(&scaled.to_rgb8())
                 .map_err(|e| e.to_string())?;
         }
-        if out.get_ref().len() <= MAX_BYTES {
+        if out.get_ref().len() <= MAX_STATIC {
             return Ok(out.into_inner());
         }
     }
     Err("Не удалось сжать изображение".into())
 }
 
-fn animation<'a>(mut decoder: impl AnimationDecoder<'a> + ImageDecoder) -> Result<Frames, String> {
+// Храним только текущий кадр. За пять секунд при минимальной задержке
+// 20 мс проигрыватель запрашивает не больше 250 кадров.
+fn animation<'a>(mut decoder: impl AnimationDecoder<'a> + ImageDecoder) -> Result<Frames<'a>, String> {
     decoder.set_limits(limits(2048)).map_err(|e| e.to_string())?;
     let (w, h) = decoder.dimensions();
-    let mut frames = vec![];
-    for frame in decoder.into_frames() {
-        if frames.len() >= 250 || (frames.len() as u64 + 1) * w as u64 * h as u64 > MAX_PIXELS {
-            return Err("Слишком большая анимация · сократи или уменьши её".into());
-        }
+    Ok(Box::new(decoder.into_frames().map(move |frame| {
         let frame = frame.map_err(|e| e.to_string())?;
         let (a, b) = frame.delay().numer_denom_ms();
         let pixels = frame.into_buffer();
         if pixels.dimensions() != (w, h) || w == 0 || h == 0 {
             return Err("Неверный размер кадра".into());
         }
-        frames.push((pixels, (a / b.max(1)).clamp(20, 5000)));
-    }
-    if frames.is_empty() {
-        return Err("Нет кадров".into());
-    }
-    Ok(frames)
+        Ok((pixels, (a / b.max(1)).clamp(20, 5000)))
+    })))
 }
 
-pub fn decode(bytes: &[u8]) -> Result<Frames, String> {
+fn decode(bytes: &[u8]) -> Result<Frames<'_>, String> {
     if bytes.len() > MAX_BYTES {
-        return Err("Больше 2 МиБ".into());
+        return Err("Больше 10 МиБ".into());
     }
     let format = image::guess_format(bytes).map_err(|e| e.to_string())?;
     match format {
@@ -111,7 +110,37 @@ pub fn decode(bytes: &[u8]) -> Result<Frames, String> {
     if img.width() == 0 || img.height() == 0 {
         return Err("Пустое изображение".into());
     }
-    Ok(vec![(img, 5000)])
+    Ok(Box::new(std::iter::once(Ok((img, 5000)))))
+}
+
+pub struct Player<'a> {
+    bytes: &'a [u8],
+    frames: Frames<'a>,
+    pub image: RgbaImage,
+    pub until: u32,
+}
+
+impl<'a> Player<'a> {
+    pub fn new(bytes: &'a [u8]) -> Result<Self, String> {
+        let mut frames = decode(bytes)?;
+        let (image, until) = frames.next().ok_or("Нет кадров")??;
+        Ok(Self { bytes, frames, image, until })
+    }
+
+    pub fn advance(&mut self, repeat: bool) -> Result<bool, String> {
+        let frame = match self.frames.next() {
+            Some(frame) => frame,
+            None if repeat => {
+                self.frames = decode(self.bytes)?;
+                self.frames.next().ok_or("Нет кадров")?
+            }
+            None => return Ok(false),
+        };
+        let (image, delay) = frame?;
+        self.image = image;
+        self.until += delay;
+        Ok(true)
+    }
 }
 
 #[cfg(test)]
@@ -124,17 +153,38 @@ mod tests {
         for format in [ImageFormat::Png, ImageFormat::Jpeg, ImageFormat::WebP] {
             bytes.clear();
             DynamicImage::ImageRgba8(frame.clone()).write_to(&mut Cursor::new(&mut bytes), format).unwrap();
-            assert_eq!(decode(&bytes).unwrap()[0].0.dimensions(), (8, 8));
+            assert_eq!(Player::new(&bytes).unwrap().image.dimensions(), (8, 8));
         }
         bytes.clear();
         image::codecs::gif::GifEncoder::new(&mut bytes)
             .encode_frames([image::Frame::new(frame.clone()), image::Frame::new(frame)])
             .unwrap();
-        assert_eq!(decode(&bytes).unwrap().len(), 2);
+        let mut player = Player::new(&bytes).unwrap();
+        assert!(player.advance(false).unwrap());
+        assert!(!player.advance(false).unwrap());
+        assert!(player.advance(true).unwrap());
+        assert_eq!(player.until, 60);
+        drop(player);
         assert!(decode(&vec![0; MAX_BYTES + 1]).is_err());
         assert!(decode(b"GIF89a").is_err());
         bytes.clear();
         RgbaImage::new(2049, 2).write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png).unwrap();
         assert!(decode(&bytes).is_err());
     }
+}
+
+#[test]
+fn gif_at_limit_and_over_limit() {
+    let mut bytes = vec![];
+    image::codecs::gif::GifEncoder::new(&mut bytes)
+        .encode_frame(image::Frame::new(RgbaImage::new(32, 32)))
+        .unwrap();
+    bytes.resize(MAX_BYTES, 0);
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), &bytes).unwrap();
+    let data = import(file.path()).unwrap();
+    assert_eq!(data.len(), 10 << 20);
+    assert!(Player::new(&data).is_ok());
+    file.as_file().set_len((MAX_BYTES + 1) as u64).unwrap();
+    assert!(import(file.path()).is_err());
 }

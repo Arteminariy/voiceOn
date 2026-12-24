@@ -36,23 +36,19 @@ fn key_name(k: u8) -> String {
 }
 
 impl Memepad {
-    pub fn drawer(
-        &mut self,
-        ui: &mut Ui,
-        session: Option<&Session>,
-        cfg: &mut Config,
-        sounds: &Soundpad,
-        p: &Palette,
-    ) {
+    pub fn drawer(&mut self, ui: &mut Ui, session: Option<&Session>, cfg: &mut Config, p: &Palette) {
         ui.spacing_mut().item_spacing.y = 6.0;
         ui.horizontal(|ui| {
             ui.label(RichText::new("МЕМПАД").font(theme::semibold(12.0)).color(p.muted));
+            if self.pending.is_some() && self.slots.iter().all(Option::is_some) {
+                ui.spinner();
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
                 if widgets::icon_button(ui, ph::DICE_FIVE, 30.0, p.muted, "Случайный мем случайному участнику")
                     .clicked()
                 {
-                    self.roulette(session, cfg, sounds);
+                    self.roulette(session, cfg);
                 }
                 if let Some(s) = session {
                     if widgets::icon_button(
@@ -60,12 +56,12 @@ impl Memepad {
                         ph::CLOUD_ARROW_UP,
                         30.0,
                         p.muted,
-                        "Заранее отправить все картинки выбранным получателям без показа",
+                        "Заранее отправить все мемы выбранным получателям без показа",
                     )
                     .clicked()
                     {
                         for i in 0..5 {
-                            self.send(i, self.target, true, session, cfg, sounds);
+                            self.send(i, self.target, true, session, cfg);
                         }
                     }
                     let (roster, my) = {
@@ -115,7 +111,7 @@ impl Memepad {
                             size,
                             Tone::Plain,
                             true,
-                            "Добавить картинку",
+                            "Добавить картинку, GIF или видео · до 10 МиБ, первые 5 секунд",
                             p,
                         )
                         .clicked()
@@ -147,7 +143,7 @@ impl Memepad {
                     );
                 }
                 if resp.clicked() {
-                    self.send(i, self.target, false, session, cfg, sounds);
+                    self.send(i, self.target, false, session, cfg);
                 }
                 resp.context_menu(|ui| {
                     if widgets::menu_item(ui, ph::SLIDERS_HORIZONTAL, "Настроить", p.text).clicked() {
@@ -163,7 +159,8 @@ impl Memepad {
                         self.import(ui.ctx(), i);
                         ui.close();
                     }
-                    if widgets::menu_item(ui, ph::TRASH, "Удалить", p.err_text).clicked() {
+                    if self.pending.is_none() && widgets::menu_item(ui, ph::TRASH, "Удалить", p.err_text).clicked()
+                    {
                         self.slots[i] = None;
                         cfg.memepad.slots[i] = Default::default();
                         if let Ok(path) = slot_path(i) {
@@ -185,7 +182,7 @@ impl Memepad {
         }
     }
 
-    pub fn editor(&mut self, ctx: &egui::Context, cfg: &mut Config, sounds: &Soundpad) {
+    pub fn editor(&mut self, ctx: &egui::Context, cfg: &mut Config) {
         let Some(i) = self.edit else { return };
         let Some(slot) = &self.slots[i] else {
             self.edit = None;
@@ -193,6 +190,7 @@ impl Memepad {
         };
         let p = theme::palette(ctx.theme() == egui::Theme::Dark);
         let sc = &mut cfg.memepad.slots[i];
+        let mut audio_action = None;
         let resp = egui::Modal::new(egui::Id::unique("memepad_editor")).show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 60.0).clamp(218.0, 300.0));
             ui.horizontal(|ui| {
@@ -266,26 +264,46 @@ impl Memepad {
                                 }
                             });
                     });
-                    if cfg.soundpad.enabled {
-                        ui.horizontal(|ui| {
-                            icon(ui, ph::MUSIC_NOTE, "Звук для предпросмотра и отправки всем", &p);
-                            let label = sc
-                                .sound
-                                .and_then(|n| sounds.slots.get(n)?.as_ref())
-                                .map_or("Без звука", |s| &s.name);
-                            egui::ComboBox::from_id_salt("meme_sound")
-                                .width(ui.available_width() - 6.0)
-                                .truncate()
-                                .selected_text(label)
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut sc.sound, None, "Без звука");
-                                    for (n, clip) in sounds.slots.iter().enumerate() {
-                                        if let Some(c) = clip {
-                                            ui.selectable_value(&mut sc.sound, Some(n), &c.name);
-                                        }
-                                    }
-                                });
-                        });
+                    let has_sound = sound::split(&slot.bytes).is_ok_and(|(_, pcm)| !pcm.is_empty());
+                    ui.horizontal(|ui| {
+                        icon(ui, ph::MUSIC_NOTE, "Звук при просмотре и отправке всем", &p);
+                        let label = if !has_sound {
+                            "Без звука"
+                        } else if sc.sound_name.is_empty() {
+                            "Звук мема"
+                        } else {
+                            &sc.sound_name
+                        };
+                        let room = (ui.available_width() - if has_sound { 82. } else { 40. }).max(60.);
+                        ui.add_sized([room, 24.], egui::Label::new(label).truncate()).on_hover_text(label);
+                        if self.pending.is_some() {
+                            ui.spinner();
+                        } else {
+                            if widgets::icon_button(
+                                ui,
+                                if has_sound { ph::SWAP } else { ph::PLUS },
+                                28.0,
+                                p.text,
+                                "Выбрать MP3, WAV, OGG или FLAC · первые 5 секунд",
+                            )
+                            .clicked()
+                            {
+                                audio_action = Some(false);
+                            }
+                            if has_sound
+                                && widgets::icon_button(ui, ph::TRASH, 28.0, p.err_text, "Удалить звук").clicked()
+                            {
+                                audio_action = Some(true);
+                            }
+                        }
+                    });
+                    if has_sound {
+                        ui.checkbox(&mut sc.muted, "Без звука");
+                    }
+                    if let Some((text, when)) = &self.notice
+                        && when.elapsed().as_secs() < 4
+                    {
+                        ui.label(RichText::new(text).size(12.0).color(p.muted));
                     }
                 },
             );
@@ -315,6 +333,9 @@ impl Memepad {
             if let Err(e) = cfg.save() {
                 self.message(e);
             }
+        }
+        if let Some(remove) = audio_action {
+            self.change_sound(ctx, i, remove);
         }
     }
 }
