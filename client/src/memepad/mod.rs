@@ -52,7 +52,7 @@ fn store(i: usize, bytes: &[u8]) -> Result<(), String> {
 
 // Копируем старые привязки до того, как пользователь сможет изменить саундпад.
 pub fn migrate(cfg: &mut Config, sounds: &crate::soundpad::Soundpad) {
-    let mut changed = false;
+    let mut changed = cfg.migrate_memepad_volume();
     for (i, sc) in cfg.memepad.slots.iter_mut().enumerate() {
         let Some(n) = sc.sound else { continue };
         let Some(clip) = sounds.slots.get(n).and_then(Option::as_ref) else {
@@ -233,7 +233,6 @@ impl Memepad {
             if self.local.take().is_some() {
                 self.preview = None;
             }
-            s.meme_pad.set_gain(cfg.memepad.volume);
             if s.shared.controls.deafened.load(Ordering::Relaxed) {
                 s.meme_pad.stop_all();
             }
@@ -242,7 +241,6 @@ impl Memepad {
         } else {
             self.target = 0;
             if let Some(local) = &self.local {
-                local.pad.set_gain(cfg.memepad.volume);
                 if local.idle_for().as_secs() >= 10 {
                     self.local = None;
                 } else {

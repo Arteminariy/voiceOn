@@ -36,6 +36,27 @@ fn key_name(k: u8) -> String {
 }
 
 impl Memepad {
+    pub fn volume_control(&self, ui: &mut Ui, session: Option<&Session>, volume: &mut f32, p: &Palette) -> bool {
+        let row = ui.horizontal(|ui| {
+            ui.label(RichText::new("Громкость мемов").size(13.0).color(p.muted));
+            let width = ui.available_width() - 40.0 - ui.spacing().item_spacing.x;
+            let changed = widgets::volume_slider(ui, width, volume, p);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new(format!("{:.0}%", *volume * 100.0)).size(12.0).color(p.muted));
+            });
+            changed
+        });
+        row.response.on_hover_text("Только у тебя · 0% выключает звук мемов · двойной клик возвращает 100%");
+        if row.inner {
+            if let Some(s) = session {
+                s.meme_pad.set_gain(*volume);
+            } else if let Some(local) = &self.local {
+                local.pad.set_gain(*volume);
+            }
+        }
+        row.inner
+    }
+
     pub fn drawer(&mut self, ui: &mut Ui, session: Option<&Session>, cfg: &mut Config, p: &Palette) {
         ui.spacing_mut().item_spacing.y = 6.0;
         ui.horizontal(|ui| {
@@ -172,6 +193,11 @@ impl Memepad {
                 });
             }
         });
+        if self.volume_control(ui, session, &mut cfg.memepad.volume, p)
+            && let Err(e) = cfg.save()
+        {
+            self.message(e);
+        }
         if let Some((text, when)) = &self.notice
             && when.elapsed().as_secs() < 4
         {
@@ -337,5 +363,44 @@ impl Memepad {
         if let Some(remove) = audio_action {
             self.change_sound(ctx, i, remove);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, PointerButton, Pos2, RawInput, Rect, Shape};
+
+    #[test]
+    fn volume_fits_narrow_drawer_and_drags_to_mute() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let pad = Memepad::default();
+        let mut volume = 1.0;
+        // Минимальная ширина окна за вычетом полей экрана входа и рамки панели.
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(226.0, 40.0));
+        let mut frame = |events| {
+            let input = RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let mut changed = false;
+            let mut out = ctx.run_ui(input, |ui| {
+                changed |= pad.volume_control(ui, None, &mut volume, &theme::palette(true));
+            });
+            out.textures_delta.clear();
+            (volume, changed, out.shapes)
+        };
+        let (_, _, shapes) = frame(vec![]);
+        let knob = shapes.iter().find_map(|s| match &s.shape {
+            Shape::Circle(c) => Some(c.center),
+            _ => None,
+        }).unwrap();
+        let down = Event::PointerButton {
+            pos: knob, button: PointerButton::Primary, pressed: true, modifiers: Default::default(),
+        };
+        frame(vec![Event::PointerMoved(knob), down]);
+        let (volume, changed, shapes) = frame(vec![Event::PointerMoved(Pos2::new(0.0, knob.y))]);
+        assert!(changed);
+        assert_eq!(volume, 0.0);
+        assert!(shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
+            if t.galley.text() == "0%" && screen.contains_rect(t.visual_bounding_rect()))));
     }
 }

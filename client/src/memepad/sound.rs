@@ -88,6 +88,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn volume_changes_apply_during_playback_on_all_meme_channels() {
+        let data = pack(b"image", &[0.5; 3]);
+        let (_, pcm) = split(&data).unwrap();
+        let pad = Arc::new(Pad::new());
+        for channel in [PREVIEW, SENT, INCOMING] {
+            let gain = if channel == INCOMING { 0.5 } else { 1.0 };
+            Output { pad: pad.clone(), channel, gain }.play(pcm, 1);
+            for volume in [0.2, 0.0, 0.4] {
+                pad.set_gain(volume);
+                let mut out = [0.0];
+                pad.mix_monitor(&mut out, false);
+                assert!((out[0] - 0.5 * gain * volume).abs() < 0.001);
+            }
+        }
+    }
+
+    #[test]
     fn bounded_audio_private_send_and_monitor_only() {
         let data = Arc::new(pack(b"image", &vec![0.25; media::MAX_SAMPLES + 1]));
         let (image, pcm) = split(&data).unwrap();

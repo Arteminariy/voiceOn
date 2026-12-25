@@ -38,12 +38,20 @@ pub struct MemepadConfig {
     pub show_button: bool,
     pub cooldown: u8,
     pub volume: f32,
+    volume_migrated: bool,
     pub slots: [MemeSlot; 5],
 }
 
 impl Default for MemepadConfig {
     fn default() -> Self {
-        Self { enabled: true, show_button: false, cooldown: 5, volume: 1.0, slots: Default::default() }
+        Self {
+            enabled: true,
+            show_button: false,
+            cooldown: 5,
+            volume: 1.0,
+            volume_migrated: false,
+            slots: Default::default(),
+        }
     }
 }
 
@@ -123,6 +131,20 @@ pub fn path() -> Option<PathBuf> {
 }
 
 impl Config {
+    /// В 0.7.0 даже нетронутый ползунок сохранялся как 100%.
+    /// Один раз возвращаем более тихий уровень, включая полное отключение.
+    pub fn migrate_memepad_volume(&mut self) -> bool {
+        if self.memepad.volume_migrated {
+            return false;
+        }
+        self.memepad.volume_migrated = true;
+        if self.memepad.volume == 1.0 && self.soundpad.volume < 1.0 {
+            self.memepad.volume = self.soundpad.volume.max(0.0);
+            return true;
+        }
+        false
+    }
+
     pub fn load() -> Config {
         path()
             .and_then(|p| std::fs::read_to_string(p).ok())
@@ -158,6 +180,35 @@ mod tests {
         assert!(!cfg.soundpad.enabled);
         assert_eq!(cfg.soundpad.volume, 1.0);
         assert!(cfg.soundpad.slots.is_empty());
+    }
+
+    #[test]
+    fn memepad_inherits_quieter_soundpad_only_once() {
+        for old in [
+            "[soundpad]\nvolume = 0.25",
+            "[soundpad]\nvolume = 0.25\n[memepad]\nvolume = 1.0",
+        ] {
+            let mut cfg: Config = toml::from_str(old).unwrap();
+            assert!(cfg.migrate_memepad_volume());
+            assert_eq!(cfg.memepad.volume, 0.25);
+            cfg.memepad.volume = 1.0;
+            cfg.soundpad.volume = 0.1;
+            let mut back: Config = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+            assert!(!back.migrate_memepad_volume());
+            assert_eq!(back.memepad.volume, 1.0);
+        }
+    }
+
+    #[test]
+    fn memepad_migration_respects_mute_custom_levels_and_boost() {
+        for (soundpad, memepad, expected) in [(0.0, 1.0, 0.0), (0.2, 0.5, 0.5), (0.5, 0.0, 0.0), (1.5, 1.0, 1.0)] {
+            let mut cfg = Config::default();
+            cfg.soundpad.volume = soundpad;
+            cfg.memepad.volume = memepad;
+            cfg.migrate_memepad_volume();
+            assert_eq!(cfg.memepad.volume, expected);
+            assert_eq!(cfg.soundpad.volume, soundpad);
+        }
     }
 
     #[test]

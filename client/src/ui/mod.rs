@@ -417,11 +417,16 @@ impl VoiceApp {
             });
 
         if meme_on && self.memepad.open {
+            // В низком окне панель со слайдером может не поместиться между шапкой и кнопками звонка.
+            let margin = Margin::symmetric(16, 10);
+            let height = (ui.available_height() - margin.sum().y).max(0.0);
             egui::Panel::bottom("memepad_drawer")
                 .show_separator_line(true)
-                .frame(Frame::NONE.fill(p.bg).inner_margin(Margin::symmetric(16, 10)))
+                .frame(Frame::NONE.fill(p.bg).inner_margin(margin))
                 .show(ui, |ui| {
-                    self.memepad.drawer(ui, Some(session), &mut self.cfg, &p);
+                    egui::ScrollArea::vertical().min_scrolled_height(height).show(ui, |ui| {
+                        self.memepad.drawer(ui, Some(session), &mut self.cfg, &p);
+                    });
                 });
         }
 
@@ -666,12 +671,9 @@ impl VoiceApp {
                                 changed |= widgets::toggle(ui, &mut self.cfg.memepad.show_button, &p);
                             });
                         });
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Громкость мемов").size(13.0).color(p.muted));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                changed |= widgets::volume_slider(ui, 110.0, &mut self.cfg.memepad.volume, &p);
-                            });
-                        });
+                        changed |= self.memepad.volume_control(
+                            ui, self.session.as_ref(), &mut self.cfg.memepad.volume, &p,
+                        );
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("Пауза между мемами").size(13.0).color(p.muted));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
