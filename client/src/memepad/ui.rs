@@ -10,27 +10,6 @@ fn icon(ui: &mut Ui, glyph: &str, tip: &str, p: &Palette) {
     ui.label(RichText::new(glyph).font(theme::icon_font(18.0)).color(p.muted)).on_hover_text(tip);
 }
 
-fn slider(ui: &mut Ui, p: &Palette, value: &mut f32, range: std::ops::RangeInclusive<f32>, step: f32, unit: &str) {
-    let (rect, response) =
-        ui.allocate_exact_size(vec2(ui.available_width() - 78.0, 24.0), egui::Sense::click_and_drag());
-    let track = rect.shrink2(vec2(7.0, 10.0));
-    if (response.clicked() || response.dragged() || response.is_pointer_button_down_on())
-        && let Some(point) = response.interact_pointer_pos()
-    {
-        let v = egui::remap_clamp(point.x, track.x_range(), range.clone());
-        *value = (v / step).round() * step;
-    }
-    let x = egui::remap_clamp(*value, range.clone(), track.x_range());
-    let center = egui::pos2(x, track.center().y);
-    ui.painter().rect_filled(track, 2, p.track);
-    ui.painter().rect_filled(egui::Rect::from_min_max(track.min, egui::pos2(x, track.bottom())), 2, p.accent);
-    ui.painter().circle_filled(center, if response.hovered() || response.dragged() { 7.0 } else { 5.5 }, p.accent);
-    response.on_hover_cursor(egui::CursorIcon::PointingHand);
-    ui.add(
-        egui::DragValue::new(value).speed(step).range(range).fixed_decimals(usize::from(step < 1.0)).suffix(unit),
-    );
-}
-
 fn key_name(k: u8) -> String {
     if k == 0 { "Без клавиши".into() } else { format!("F{k}") }
 }
@@ -231,7 +210,7 @@ impl Memepad {
                     let mut secs = sc.style.tenths as f32 / 10.0;
                     ui.horizontal(|ui| {
                         icon(ui, ph::TIMER, "Длительность", &p);
-                        slider(ui, &p, &mut secs, 0.1..=5.0, 0.1, " с");
+                        widgets::value_slider(ui, &p, &mut secs, 0.1..=5.0, 0.1, " с");
                     });
                     sc.style.tenths = (secs * 10.0).round() as u8;
                     for (glyph, tip, value) in [
@@ -241,7 +220,7 @@ impl Memepad {
                         ui.horizontal(|ui| {
                             icon(ui, glyph, tip, &p);
                             let mut percent = *value as f32;
-                            slider(ui, &p, &mut percent, 10.0..=100.0, 1.0, " %");
+                            widgets::value_slider(ui, &p, &mut percent, 10.0..=100.0, 1.0, " %");
                             *value = percent.round() as u8;
                         });
                     }

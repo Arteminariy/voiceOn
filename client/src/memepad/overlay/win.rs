@@ -103,20 +103,79 @@ impl Window {
         }
     }
 
-    pub fn draw(&mut self, (x, y, width, height): Bounds, pixels: &[u8]) -> Result<()> {
-        let size = SIZE { cx: width as i32, cy: height as i32 };
-        let info = BITMAPINFO {
+    pub fn active_cs2(&self) -> Option<(Bounds, HWND)> {
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.is_null() || IsIconic(hwnd) != 0 || IsWindowVisible(hwnd) == 0 {return None;}
+            let mut buf = [0u16; 256];
+            let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) as usize;
+            if !is_cs2(&String::from_utf16_lossy(&buf[..len])) {return None;}
+            let len = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) as usize;
+            let class = String::from_utf16_lossy(&buf[..len]);
+            if !matches!(class.as_str(), "SDL_app" | "SDL3_app" | "Valve001") && !is_cs2(&class) {
+                return None;
+            }
+            let mut origin = POINT::default();
+            let mut rect = RECT::default();
+            if GetClientRect(hwnd, &mut rect) == 0 || ClientToScreen(hwnd, &mut origin) == 0
+                || rect.right <= 0 || rect.bottom <= 0 {return None;}
+            Some(((origin.x,origin.y,rect.right as u32,rect.bottom as u32), hwnd))
+        }
+    }
+
+    fn bitmap(width: u32, height: u32) -> BITMAPINFO {
+        BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: size.cx,
-                biHeight: -size.cy,
+                biWidth: width as i32,
+                biHeight: -(height as i32),
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB,
                 ..Default::default()
             },
             ..Default::default()
-        };
+        }
+    }
+
+    /// Область клиентского окна без CAPTUREBLT, чтобы не захватывать слоистую РЛС.
+    pub fn radar_pixels(&self, game: HWND, (x, y, w, h): Bounds) -> Option<Vec<u8>> {
+        unsafe {
+            let src = GetDC(game);
+            if src.is_null() { return None; }
+            let dc = CreateCompatibleDC(src);
+            if dc.is_null() {
+                ReleaseDC(game, src);
+                return None;
+            }
+            let mut bits = null_mut();
+            let bmp = CreateDIBSection(dc, &Self::bitmap(w, h), DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            let mut pixels = None;
+            if !bmp.is_null() {
+                let old = SelectObject(dc, bmp);
+                if !old.is_null() && !bits.is_null()
+                    && BitBlt(dc, 0, 0, w as i32, h as i32, src, x, y, SRCCOPY) != 0
+                    && GdiFlush() != 0
+                {
+                    pixels = Some(std::slice::from_raw_parts(bits.cast::<u8>(), (w*h*4) as usize).to_vec());
+                }
+                SelectObject(dc, old);
+                DeleteObject(bmp);
+            }
+            DeleteDC(dc);
+            ReleaseDC(game, src);
+            pixels
+        }
+    }
+
+    pub fn hide(&self) -> Result<()> {
+        unsafe { ShowWindow(self.0, SW_HIDE); }
+        Ok(())
+    }
+
+    pub fn draw(&mut self, (x, y, width, height): Bounds, pixels: &[u8]) -> Result<()> {
+        let size = SIZE { cx: width as i32, cy: height as i32 };
+        let info = Self::bitmap(width, height);
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
             BlendFlags: 0,

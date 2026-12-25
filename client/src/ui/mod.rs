@@ -79,6 +79,7 @@ pub struct VoiceApp {
     /// Модуль саундпада: слоты, дровер, диалог обрезки.
     soundpad: Soundpad,
     memepad: crate::memepad::Memepad,
+    sonar: crate::sonar::Sonar,
 }
 
 impl VoiceApp {
@@ -127,6 +128,7 @@ impl VoiceApp {
             autostart_error,
             soundpad,
             memepad: Default::default(),
+            sonar: Default::default(),
         }
     }
 
@@ -685,6 +687,11 @@ impl VoiceApp {
                 });
 
                 Frame::NONE.fill(p.surface).corner_radius(CornerRadius::same(10)).inner_margin(Margin::same(12)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    self.sonar.settings(ui, &mut self.cfg, self.session.as_ref(), &p);
+                });
+
+                Frame::NONE.fill(p.surface).corner_radius(CornerRadius::same(10)).inner_margin(Margin::same(12)).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         ui.vertical(|ui| {
@@ -882,6 +889,7 @@ impl eframe::App for VoiceApp {
         }
         self.handle_tray(ctx);
         self.memepad.tick(ctx, &mut self.cfg, self.session.as_ref());
+        self.sonar.tick(&self.cfg, self.session.as_ref());
         if crate::single_instance::take_show_request() {
             self.show(ctx);
         }

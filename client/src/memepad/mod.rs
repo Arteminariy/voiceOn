@@ -1,6 +1,6 @@
 //! Пять локальных слотов. Файлы отправляются только по явной команде.
 mod media;
-mod overlay;
+pub(crate) mod overlay;
 mod sound;
 pub mod transfer;
 mod ui;

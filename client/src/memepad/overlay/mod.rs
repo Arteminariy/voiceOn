@@ -18,6 +18,7 @@ use std::{
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Bounds = (i32, i32, u32, u32);
+pub(crate) use platform::Window;
 
 // Обход от верхних окон к нижним. При одинаковом приоритете оставляем первое.
 #[derive(Default)]

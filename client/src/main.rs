@@ -11,6 +11,7 @@ mod memepad;
 mod modules;
 mod session;
 mod single_instance;
+mod sonar;
 mod soundpad;
 mod tray;
 mod ui;

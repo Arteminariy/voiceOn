@@ -29,6 +29,7 @@ pub struct Config {
     /// Модуль «Саундпад».
     pub soundpad: SoundpadConfig,
     pub memepad: MemepadConfig,
+    pub sonar: crate::sonar::Settings,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -122,6 +123,7 @@ impl Default for Config {
             autostart: false,
             soundpad: SoundpadConfig::default(),
             memepad: MemepadConfig::default(),
+            sonar: Default::default(),
         }
     }
 }

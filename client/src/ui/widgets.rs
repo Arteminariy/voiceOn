@@ -170,6 +170,29 @@ pub fn level_bar(ui: &mut Ui, frac: f32, pal: &Palette) {
     ui.painter().rect_filled(fill, CornerRadius::same(2), pal.accent);
 }
 
+pub fn value_slider(ui: &mut Ui, p: &Palette, value: &mut f32, range: std::ops::RangeInclusive<f32>, step: f32, unit: &str) {
+    let decimals = if step < 0.1 { 2 } else { usize::from(step < 1.0) };
+    let reserve = if decimals == 2 { 98.0 } else { 78.0 };
+    let (rect, response) =
+        ui.allocate_exact_size(vec2((ui.available_width() - reserve).max(38.), 24.0), egui::Sense::click_and_drag());
+    let track = rect.shrink2(vec2(7.0, 10.0));
+    if (response.clicked() || response.dragged() || response.is_pointer_button_down_on())
+        && let Some(point) = response.interact_pointer_pos()
+    {
+        let v = egui::remap_clamp(point.x, track.x_range(), range.clone());
+        *value = (v / step).round() * step;
+    }
+    let x = egui::remap_clamp(*value, range.clone(), track.x_range());
+    let center = egui::pos2(x, track.center().y);
+    ui.painter().rect_filled(track, 2, p.track);
+    ui.painter().rect_filled(egui::Rect::from_min_max(track.min, egui::pos2(x, track.bottom())), 2, p.accent);
+    ui.painter().circle_filled(center, if response.hovered() || response.dragged() { 7.0 } else { 5.5 }, p.accent);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    ui.add(
+        egui::DragValue::new(value).speed(step).range(range).fixed_decimals(decimals).suffix(unit),
+    );
+}
+
 /// Слайдер громкости 0..2 (0–200%) с шагом 5%; двойной клик — 100%. Возвращает true, если значение изменилось.
 pub fn volume_slider(ui: &mut Ui, width: f32, value: &mut f32, pal: &Palette) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(width.max(30.0), 18.0), Sense::click_and_drag());

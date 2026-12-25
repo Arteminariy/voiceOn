@@ -11,6 +11,8 @@ pub struct Window {
     id: u32,
     gc: u32,
     depth: u8,
+    root: u32,
+    active: u32,
 }
 
 x11rb::atom_manager! {
@@ -125,7 +127,45 @@ impl Window {
             .check()?;
         let gc = conn.generate_id()?;
         conn.create_gc(gc, id, &CreateGCAux::new())?.check()?;
-        Ok((Self { conn, id, gc, depth }, bounds))
+        let active = conn.intern_atom(false, b"_NET_ACTIVE_WINDOW")?.reply()?.atom;
+        Ok((Self { conn, id, gc, depth, root, active }, bounds))
+    }
+
+    /// В XWayland фокус может уйти в нативное окно без смены последнего X11-клиента.
+    pub fn active_cs2(&self) -> Option<(Bounds, u32)> {
+        let c = &self.conn;
+        let focus = c.get_input_focus().ok()?.reply().ok()?.focus;
+        if focus <= 1 || focus == self.root { return None; }
+        let active = c.get_property(false, self.root, self.active, AtomEnum::WINDOW, 0, 1)
+            .ok()?.reply().ok()?;
+        let window = active.value32().and_then(|mut ids| ids.next()).unwrap_or(focus);
+        if window != focus { return None; }
+        let class = c.get_property(false, window, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256)
+            .ok()?.reply().ok()?;
+        if !class.value.split(|&v| v == 0).any(|s| is_cs2(&String::from_utf8_lossy(s))) {
+            return None;
+        }
+        let attrs = c.get_window_attributes(window).ok()?;
+        let geometry = c.get_geometry(window).ok()?;
+        let pos = c.translate_coordinates(window, self.root, 0, 0).ok()?;
+        if attrs.reply().ok()?.map_state != MapState::VIEWABLE {return None;}
+        let (g,p)=(geometry.reply().ok()?,pos.reply().ok()?);
+        Some(((p.dst_x.into(),p.dst_y.into(),g.width.into(),g.height.into()), window))
+    }
+
+    /// Читаем только прямоугольник клиента игры, без корневого окна и оверлея.
+    pub fn radar_pixels(&self, game: u32, (x, y, w, h): Bounds) -> Option<Vec<u8>> {
+        let reply = self.conn.get_image(
+            ImageFormat::Z_PIXMAP, game, x.try_into().ok()?, y.try_into().ok()?,
+            w.try_into().ok()?, h.try_into().ok()?, u32::MAX,
+        ).ok()?.reply().ok()?;
+        (matches!(reply.depth, 24 | 32) && reply.data.len() == (w * h * 4) as usize).then_some(reply.data)
+    }
+
+    pub fn hide(&self) -> Result<()> {
+        self.conn.unmap_window(self.id)?;
+        self.conn.flush()?;
+        Ok(())
     }
 
     pub fn draw(&mut self, (x, y, w, h): Bounds, pixels: &[u8]) -> Result<()> {
