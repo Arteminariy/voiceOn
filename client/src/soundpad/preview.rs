@@ -30,6 +30,19 @@ pub struct LocalPad {
 impl LocalPad {
     pub fn start(output: Option<&str>) -> Result<LocalPad, String> {
         let dev = audio::find_device(false, output)?;
+        Self::from_device(dev)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn start_exact(name: &str) -> Result<LocalPad, String> {
+        use cpal::traits::HostTrait;
+        let dev = cpal::default_host().output_devices().map_err(|e| e.to_string())?
+            .find(|d| d.description().is_ok_and(|d| d.name() == name))
+            .ok_or("Виртуальный кабель отключён")?;
+        Self::from_device(dev)
+    }
+
+    fn from_device(dev: cpal::Device) -> Result<LocalPad, String> {
         let cfg = audio::pick_config(&dev, false)?;
         let rate = cfg.sample_rate();
         let channels = cfg.channels() as usize;

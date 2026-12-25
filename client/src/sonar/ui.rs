@@ -390,6 +390,20 @@ impl Sonar {
                 if on && action(ui, p, ph::SCAN, s.auto_ping, tip) {
                     s.auto_ping = !s.auto_ping;
                 }
+                #[cfg(target_os = "linux")]
+                let tip = "Только автопинг в CS2. Создать постоянный виртуальный вход PipeWire voiceOn Sonar. Выбери его в игре перед включением открытого микрофона. Голос не подмешивается.";
+                #[cfg(windows)]
+                let tip = "Только автопинг в CS2 через отдельный VB-CABLE. Выбери CABLE Output в игре перед включением открытого микрофона. Голос не подмешивается.";
+                if on && s.auto_ping && action(ui, p, ph::GAME_CONTROLLER, self.game.is_some(), tip) {
+                    if self.game.take().is_none() {
+                        self.error = None;
+                        self.contact.store(false, Ordering::Relaxed);
+                        match game::Game::start() {
+                            Ok(g) => self.game = Some(g),
+                            Err(err) => self.error = Some(err),
+                        }
+                    }
+                }
                 icon(ui, ph::KEYBOARD, p.muted, "Клавиша импульса действует только при активной CS2");
                 egui::ComboBox::from_id_salt("sonar_key")
                     .width(59.)
@@ -428,6 +442,9 @@ impl Sonar {
             });
             ui.separator();
             preview |= self.lab.show(ui, s, p);
+        }
+        if !on || !s.auto_ping {
+            self.game = None;
         }
         if !on {
             s.auto_ping = false;

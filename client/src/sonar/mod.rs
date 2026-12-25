@@ -1,5 +1,6 @@
 //! РЛС. Оверлей и ручной сигнал независимы от локальной проверки файлов.
 mod display;
+mod game;
 mod hud;
 mod media;
 mod scan;
@@ -107,6 +108,8 @@ pub struct Sonar {
     monitor: Option<display::Placement>,
     pending: Arc<AtomicBool>,
     broadcast: bool,
+    contact: Arc<AtomicBool>,
+    game: Option<game::Game>,
     local: Option<LocalPad>,
     last_ping: Option<Instant>,
     error: Option<String>,
@@ -119,10 +122,13 @@ impl Sonar {
         self.monitor = None;
         self.error = None;
         self.pending = Default::default();
+        self.contact = Default::default();
+        let contact = self.contact.clone();
         let pending = self.pending.clone();
         let repaint = ctx.clone();
-        self.screen = Some(display::Screen::start(settings, ctx.clone(), move |_| {
-            pending.store(true, Ordering::Relaxed);
+        self.screen = Some(display::Screen::start(settings, ctx.clone(), move |kind| {
+            let flag = if kind == 1 { &contact } else { &pending };
+            flag.store(true, Ordering::Relaxed);
             repaint.request_repaint();
         }));
     }
@@ -168,6 +174,10 @@ impl Sonar {
         if session.is_some() || self.local.as_ref().is_some_and(|p| p.idle_for() > Duration::from_secs(3)) {
             self.local = None;
         }
+        if let Some(e) = self.game.as_mut().and_then(game::Game::error) {
+            self.game = None;
+            self.error = Some(e);
+        }
         if let Some(s) = &self.screen {
             for result in s.status.try_iter() {
                 match result {
@@ -175,12 +185,21 @@ impl Sonar {
                     Err(e) => {
                         self.error = Some(e);
                         self.screen = None;
+                        self.game = None;
                         self.broadcast = false;
                         return;
                     }
                 }
             }
-            if self.pending.swap(false, Ordering::Relaxed) && self.monitor.is_some() {
+            let hit = self.contact.swap(false, Ordering::Relaxed) && cfg.sonar.auto_ping;
+            let manual = self.pending.swap(false, Ordering::Relaxed);
+            if hit && self.monitor.is_some()
+                && !session.is_some_and(|s| s.shared.controls.deafened.load(Ordering::Relaxed))
+                && let Some(game) = &mut self.game
+            {
+                game.hit(cfg.sonar, Instant::now());
+            }
+            if (hit || manual) && self.monitor.is_some() {
                 self.emit(cfg, session, true);
             }
         }
